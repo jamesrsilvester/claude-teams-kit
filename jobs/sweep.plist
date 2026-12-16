@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.kit.sweep</string>
+  <key>ProgramArguments</key>
+  <array><string>/usr/bin/python3</string><string>{{KIT}}/bin/sweep.py</string></array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+  <key>StartInterval</key><integer>3600</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>{{LOGS}}/sweep.log</string>
+  <key>StandardErrorPath</key><string>{{LOGS}}/sweep.log</string>
+</dict>
+</plist>

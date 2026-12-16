@@ -1,0 +1,20 @@
+{
+  "about": "The kinds of change. Paths are regular expressions; change them to match your repo. A protected path always needs the boss's typed word.",
+  "protected": ["^functions/", "^server/", "\\.rules$", "^migrations/", "^\\.github/", "(^|/)package(-lock)?\\.json$"],
+  "reviewers_by_path": [
+    { "paths": ["^functions/", "^server/", "\\.rules$", "^migrations/"], "reviewers": ["eng", "ops"] },
+    { "paths": ["^\\.github/"], "reviewers": ["ops"] },
+    { "paths": ["\\.(css|scss)$", "^src/ui/"], "reviewers": ["design"] },
+    { "paths": ["^src/pages/", "^src/features/"], "reviewers": ["design", "content"] },
+    { "paths": ["^site/"], "reviewers": ["content"] }
+  ],
+  "classes": {
+    "tests": { "meaning": "Tests only.", "only": ["(^|/)tests?/", "\\.(test|spec)\\.[a-z]+$"], "merge_on_green": true },
+    "docs": { "meaning": "Docs only.", "only": ["^docs/", "\\.md$"], "merge_on_green": true },
+    "words": { "meaning": "Wording, with no change to what anything does.", "reviewers": ["content"], "merge_on_green": true },
+    "look": { "meaning": "A fix inside the approved look.", "reviewers": ["design"], "merge_on_green": true },
+    "feature": { "meaning": "Something a person can newly see or do, from an approved sketch.", "merge_on_green": false },
+    "fix": { "meaning": "A fault fixed, with a test that would have caught it.", "merge_on_green": false },
+    "gated": { "meaning": "Touches data, sign-in, money, access, deploys or the checks themselves.", "merge_on_green": false }
+  }
+}

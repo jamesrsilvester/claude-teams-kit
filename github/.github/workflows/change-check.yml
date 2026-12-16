@@ -1,0 +1,25 @@
+# Does each change say what it is, and do its files fit? It only warns until CHANGE_CHECK_REQUIRED is 'true'.
+name: Change check
+on:
+  pull_request:
+    types: [opened, synchronize, edited, ready_for_review]
+permissions:
+  contents: read
+concurrency:
+  group: change-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  change_check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      CHANGE_CHECK_REQUIRED: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: node --test .github/scripts/check_change.test.mjs
+      - run: |
+          git diff --name-only --no-renames HEAD^1 HEAD > "$RUNNER_TEMP/files"
+          node .github/scripts/check_change.mjs "$RUNNER_TEMP/files"

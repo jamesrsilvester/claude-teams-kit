@@ -1,0 +1,6 @@
+# yours, never pushed: the settings, the teams' files and the database
+kit.json
+notes/
+__pycache__/
+*.pyc
+.DS_Store

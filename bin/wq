@@ -1,0 +1,4 @@
+#!/bin/sh
+# Work DB, with your notes folder filled in and the to-do file kept in step. bin/wq --help lists the commands.
+cd "$(dirname "$0")/.." || exit 1
+exec /usr/bin/python3 bin/wq_run.py "$@"
