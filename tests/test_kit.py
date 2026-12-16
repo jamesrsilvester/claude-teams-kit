@@ -203,6 +203,20 @@ class Flow(Kit):
         self.assertIn('eng: eng row 1 no longer waits on the boss, but they never said yes', self.run_('bin/sweep.py', '--print'))
         self.assertTrue(self.status('eng', 1).startswith('blocked'))
 
+    def test_a_yes_counts_for_a_row_parked_meanwhile(self):
+        self.hold_for_the_boss()
+        self.wq('park', '1', '--why', 'later', '--who', 'eng')
+        self.note('cos-boss-live.md', 'go ahead\n')
+        self.assertIn('their team runs bin/wq ready: eng:1', self.answer('go ahead', '--yes'))
+        told = [l for l in self.note('cos-queue-eng.md').splitlines() if 'the boss answered' in l][0]
+        self.assertIn('run bin/wq ready on it, with --why', told)
+        self.assertNotIn('expects: none', told)   # the team has something to do
+        self.run_('bin/sweep.py')
+        self.assertTrue(self.status('eng', 1).startswith('parked'))
+        self.wq('ready', '1', '--why', 'the boss said yes', '--who', 'eng')
+        self.wq('start', '1', '--who', 'eng')
+        self.assertNotIn('never said yes', self.run_('bin/sweep.py', '--print'))
+
     def test_a_row_opened_by_hand_is_named_and_will_not_start(self):
         self.hold_for_the_boss()
         p = self.note('cos-queue-eng.md')

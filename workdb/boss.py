@@ -851,6 +851,9 @@ def _mark_gates_met(c, ask_id, who, now, at, proof):
             (item['id'], ask_id)).fetchone()
         if g is None:
             stale.append(ref)
+            if item is not None:
+                c.execute("UPDATE gates SET met_at=?, proof=? WHERE id=(SELECT MAX(id) FROM gates WHERE item_id=? AND kind='boss' AND arg=?)",
+                          (now, json.dumps(proof, sort_keys=True), item['id'], ask_id))
             continue
         c.execute('UPDATE gates SET met_at=?, proof=? WHERE id=?', (now, json.dumps(proof, sort_keys=True), g['id']))
         _event(c, 'ask_holds', ask_id, at, who, 'gate_met', None,
@@ -896,7 +899,7 @@ def _answer(c, args, who, now, at, key, words, how, record, side, notes, out, ac
     if gone:
         text += ' That is a no, so the rows it held are dropped: %s.' % ', '.join(gone)
     if stale:
-        text += ' Not marked, their Status no longer waits on %s: %s.' % (key, ', '.join(stale))
+        text += ' Their yes covers %s too, but the Status there no longer waits on %s, so it does not open by itself. If the work should start, run bin/wq ready on it, with --why.' % (', '.join(stale), key)
     if ack or gone or (marked and not stale):
         text += NOTE_END
     inbox_id = _inbox(c, now, who, team, text)
@@ -922,7 +925,7 @@ def _answer_show(out, side):
         lines.append('answered: %s, Inbox bullet %d to %s' % ('a no, %d held row(s) dropped' % len(out['dropped']) if out['dropped'] else
                      '%d held row(s) marked met' % len(out['gates_met']), out['inbox'], payload['ask']['owner_team']))
         if out['not_marked']:
-            lines.append('not marked (no boss %s gate now): %s' % (key, ', '.join(out['not_marked'])))
+            lines.append('yes noted, but not waiting on %s any more, so their team runs bin/wq ready: %s' % (key, ', '.join(out['not_marked'])))
         if 'ledger' in side.report:
             lines.append('ledger: %s' % side.report['ledger']['line'])
         if 'card' in ans:

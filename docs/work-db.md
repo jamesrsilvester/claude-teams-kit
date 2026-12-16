@@ -44,7 +44,7 @@ Read a note within a day, or the sweep calls it late.
 
 The record file holds their exact words. After an answer, run `bin/sweep.py`: the rows it held open then, not an hour later.
 
-A row under `--holds` must already be blocked with a plain `--gate boss --on ""`. Only a yes opens it. `bin/wq ready` and `start` refuse, even after the row was parked or dropped, and the sweep names one that was opened by hand. The COS can open it with `--who cos` and a reason when the question no longer stands.
+A row under `--holds` must already be blocked with a plain `--gate boss --on ""`. Only a yes opens it. `bin/wq ready` and `start` refuse, even after the row was parked or dropped, and the sweep names one that was opened by hand. The COS can open it with `--who cos` and a reason when the question no longer stands. The tools trust the name after `--who`, so never type another team's.
 
 An answer between choices is a yes. "Not yet" is a skip, so the row stays held.
 
