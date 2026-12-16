@@ -47,7 +47,7 @@ Run:
 ```
 gh repo clone <the kit's name, from the invite> ~/kit
 ```
-Keep it in your home folder, as here. Documents and Desktop can sync to iCloud, which breaks the database, and the Mac blocks scheduled jobs from reading them.
+Keep it in your home folder, where this command puts it. Documents and Desktop can sync to iCloud, which breaks the database, and the Mac blocks scheduled jobs from reading them.
 
 Check:
 ```
@@ -61,7 +61,7 @@ CLAUDE.md  README.md  SETUP.md  VERSION  bin  charters  docs  github  jobs  kitc
 ## 5. Make your notes folder
 Teams hand each other work as short files in one folder. Git doesn't track it.
 
-Run these two:
+Run:
 ```
 cd ~/kit
 python3 bin/setup.py notes
@@ -77,7 +77,7 @@ It should print your name. Stay in this folder for the steps below.
 ## 6. Set your time zone
 Every time the teams show you is in your zone.
 
-Run it with your own zone:
+Run this with your own zone:
 ```
 python3 bin/setup.py zone America/New_York
 ```
@@ -96,7 +96,7 @@ It should print: `| 1 | a test row | test | none | ready |`
 1. Install the Claude desktop app and sign in with your own Claude plan.
 2. Open the Code tab, and start a session in `~/kit`.
 3. Rename the session to `cos`, in lowercase. The wake script finds each team by its session's name.
-4. Pick how much it may do without asking you, in the permission menu by the message box. **Auto** suits a team that gets woken while you're away: on **Ask**, it stops at its first command and waits for your click. Auto never replaces your typed yes for merges, money or anything sent to people.
+4. Pick how much it may do without asking you, in the permission menu by the message box. **Auto** suits a team that gets woken while you're away: on **Manual**, it stops at its first command and waits for your click. Even on Auto, teams still wait for your typed yes for merges, money or anything sent to people.
 5. Paste in the start message at the bottom of `charters/cos.md`.
 
 Check: in that session, type `/waiting`. It should answer: `Nothing is waiting on you.`
@@ -104,13 +104,13 @@ Check: in that session, type `/waiting`. It should answer: `Nothing is waiting o
 ## 9. Add two or three teams
 Start with the work you do most, like Engineering and Design. Each team has a charter template in `charters/`. Read it, and change its goal and what it owns to fit your work.
 
-Run it with the teams you chose:
+Run this with the teams you chose:
 ```
 python3 bin/setup.py team eng design
 ```
 It should print: `started: cos, eng, design`
 
-Then start a session for each one, the way you did in step 8: in `~/kit`, named after the team (`eng`, `design`), on the permission setting you want, with the start message from its own charter.
+Then start a session in `~/kit` for each one, as you did in step 8. Name each after its team (`eng`, `design`). Pick its permission setting, and paste the start message from its charter.
 
 Check:
 ```
@@ -159,7 +159,7 @@ mkdir -p ~/.claude/commands && cp ~/kit/.claude/commands/consult.md ~/.claude/co
 ---
 
 ## If something stops
-- **A team doesn't wake.** Run `python3 bin/wake.py --test eng`. It says what's wrong. The usual causes: the session isn't named `eng`, or the Claude app was closed and the session hasn't been opened since.
-- **A job stopped.** Run `python3 bin/jobs.py check`. Each job's log is in `notes/state/logs/`.
-- **You want your notes back.** Each backup in `~/kit-backups` is one file. Double-click it to open it.
+- **A team doesn't wake.** Run `python3 bin/wake.py --test eng` (use that team's name instead of `eng`). It says what's wrong. Usual causes: the session isn't named after the team, or the Claude app was closed. Rename the session, or open it once in the Claude app.
+- **A job stopped.** Run `python3 bin/jobs.py check` (add `awake` to check keep-awake). To start one that's off, run `python3 bin/jobs.py load` (for keep-awake, `python3 bin/jobs.py load awake`). Each job's log is in `notes/state/logs/`.
+- **You want your notes back.** Each backup in `~/kit-backups` is one file. Double-click it to unpack it.
 - **Your Claude plan is running low.** Type `/sleep-mode` in the chief of staff's session.
