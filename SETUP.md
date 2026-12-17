@@ -1,6 +1,6 @@
 # Setting up the kit
 
-This guide sets up the kit on your Mac, one step at a time. Each step ends with a check you run, and what it should print. If a check prints something else, stop there and ask the person who gave you the kit, or ask Claude in this folder.
+This guide sets up the kit on your Mac, one step at a time. Each step ends with a check you run, and what it should print. If a check prints something else, stop there and ask Claude in this folder.
 
 Two things to know first:
 - Leave this Mac on. Scheduled checks only run while it's awake.
@@ -41,11 +41,11 @@ gh auth status
 It should print a line with `Logged in to github.com`.
 
 ## 4. Get the kit
-You get an invite to the kit on GitHub. Accept it first.
+This puts your own copy on your Mac. What you change in it stays with you.
 
 Run:
 ```
-gh repo clone <the kit's name, from the invite> ~/kit
+gh repo clone jamesrsilvester/claude-teams-kit ~/kit
 ```
 Keep it in your home folder, where this command puts it. Documents and Desktop can sync to iCloud, which breaks the database, and the Mac blocks scheduled jobs from reading them.
 
@@ -55,8 +55,10 @@ ls ~/kit
 ```
 It should print these names:
 ```
-CLAUDE.md  README.md  SETUP.md  VERSION  bin  charters  docs  github  jobs  kitconf.py  rules  tests  workdb
+CLAUDE.md  LICENSE  README.md  SETUP.md  VERSION  bin  charters  docs  github  jobs  kitconf.py  rules  tests  workdb
 ```
+
+**Clone it, don't fork it.** A fork of this kit is public, and so is everything you push to it, like your teams' charters. If you want your copy on GitHub too, push it to a new private repo of your own.
 
 ## 5. Make your notes folder
 Teams hand each other work as short files in one folder. Git doesn't track it.
@@ -96,7 +98,9 @@ It should print: `| 1 | a test row | test | none | ready |`
 1. Install the Claude desktop app and sign in with your own Claude plan.
 2. Open the Code tab, and start a session in `~/kit`.
 3. Rename the session to `cos`, in lowercase. The wake script finds each team by its session's name.
-4. Pick how much it may do without asking you, in the permission menu by the message box. **Auto** suits a team that gets woken while you're away: on **Manual**, it stops at its first command and waits for your click. Even on Auto, teams still wait for your typed yes for merges, money or anything sent to people.
+4. Pick how much it may do without asking you, in the permission menu by the message box. **Auto** suits a team that gets woken while you're away: on **Manual**, it stops at its first command and waits for your click. The rules tell every team to wait for your typed yes for merges, money or anything sent to people.
+
+   **That rule is an instruction to Claude, not a lock.** Claude can get it wrong, and words in a web page or a file it reads could steer it while you're away. Use Manual for any team that can reach a live site, money or people's data, and don't leave passwords or keys where a team can read them.
 5. Paste in the start message at the bottom of `charters/cos.md`.
 
 Check: in that session, type `/waiting`. It should answer: `Nothing is waiting on you.`

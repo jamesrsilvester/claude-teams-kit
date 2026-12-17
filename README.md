@@ -2,7 +2,7 @@
 
 A way to run several Claude sessions as one small company. You talk to one of them, the chief of staff. It turns what you ask for into work for the others, and brings back one question at a time.
 
-**Start with [SETUP.md](SETUP.md).** Twelve steps, each with a check. Questions: ask the person who gave you the kit, or ask Claude in this folder.
+**Start with [SETUP.md](SETUP.md).** Twelve steps, each with a check. Questions: ask Claude in this folder.
 
 ## How it works
 - **Teams** are Claude sessions, each with a charter: its goal, its field, and what it may decide alone. Ten templates are in `charters/`. Start with two or three.
@@ -10,7 +10,7 @@ A way to run several Claude sessions as one small company. You talk to one of th
 - **Work DB** keeps every team's to-do list, and opens a row when the thing it waited for happens.
 - **The wake script** tells a session when there's something new for it, so you don't carry messages.
 - **The sweep** looks every hour for work that stalled.
-- **You** decide what's hard to undo. Merges, money, sign-in, people's data and anything sent to a real person wait for your typed yes.
+- **You** decide what's hard to undo. Merges, money, sign-in, people's data and anything sent to a real person wait for your typed yes. That's an instruction to Claude, not a lock: step 8 of the setup guide says what to watch for. The parts in `github/` let a few small kinds of change, like tests and docs, be marked to merge once their checks pass. To keep those for yourself too, set them to `false` in `classes.json`.
 
 ## What you type in the chief of staff's session
 | Type | You get |
@@ -40,7 +40,7 @@ Plain words work too: "what's waiting on me?"
 ## Good to know
 - It needs a Mac that stays on, a Claude plan with room for several sessions, and Python 3.9 or newer (the Mac's own is fine).
 - It uses your Claude plan, never a pay-per-call key. The wake script sends one small message for each wake.
-- The Claude app pauses a session's own messages to other sessions after about ten between your messages. The wake script isn't held to that.
+- The Claude app pauses a session's own messages to other sessions after about ten between your messages. The wake script starts its own short session for each message, at most 6 an hour for each team. To find a team's session by name, it reads the Claude session files on this Mac.
 - After you quit the Claude app, open each team's session once, so it can be woken again.
 - Backups stay on this Mac, in `~/kit-backups`. Copy them to another disk now and then.
-- This is a copy made on one day. Newer versions don't arrive by themselves, and it's yours to change.
+- This is a copy made on one day. Newer versions don't arrive by themselves, and it's yours to change under the MIT licence in `LICENSE`. Clone it, don't fork it: a fork is public.
