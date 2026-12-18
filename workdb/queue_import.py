@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import sqlite3
+import sys
 import tempfile
 import time
 import types
@@ -69,6 +70,64 @@ def load_gate_check(path=None):
         raise wq.WqError('cannot load gate_check %s: %s: %s' % (path, type(e).__name__, e))
     _GC[path] = mod
     return mod
+
+
+_REASONS = {}       # path -> (the file's stamp, reason_kind or None, why not)
+# One plain phrase for each kind we store. A list that names any of them otherwise isn't used.
+REASON_PROBES = (('a measurement window', 'measurement window'), ('first live run', 'proof run'), ('weekly', 'rhythm'),
+                 ("Boss's date", 'boss'), ('an outside date', 'outside date'), ('sleep mode', 'sleep mode'))
+
+
+def _reason_path():
+    return os.path.join(os.path.dirname(GATE_CHECK_PATH), 'rule9_holds.py')
+
+
+def load_reason_kind():
+    """None when it can't load or answers a known phrase wrongly; never an error. The
+    file is read once, and again only when it changes. word_list_fault() says what is wrong, and every import prints it."""
+    path = _reason_path()
+    try:
+        s = os.stat(path)
+        stamp = (s.st_mtime_ns, s.st_size, s.st_ino)
+    except OSError:
+        stamp = None
+    if path in _REASONS and _REASONS[path][0] == stamp:
+        return _REASONS[path][1]
+    fn, why = None, None
+    was, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        with open(path, encoding='utf-8') as f:
+            src = f.read()
+        mod = types.ModuleType('wq_rule9_holds')
+        mod.__file__ = path
+        exec(compile(src, path, 'exec'), mod.__dict__)
+        raw = mod.reason_kind
+        wrong = [(p, raw(p)) for p, k in REASON_PROBES if raw(p) != k]
+        if wrong:
+            why = 'it reads %r as %r' % wrong[0]
+        else:
+            def fn(text):
+                try:
+                    k = raw(text)
+                except (Exception, SystemExit):
+                    return None
+                return k if isinstance(k, str) else None
+    except (Exception, SystemExit) as e:
+        why = '%s: %s' % (type(e).__name__, str(e)[:120])
+    finally:
+        sys.dont_write_bytecode = was
+    _REASONS[path] = (stamp, fn, why)
+    return fn
+
+
+def word_list_fault():
+    """One line when Ops's word list can't be used, else None."""
+    if not os.path.exists(_reason_path()):
+        return None
+    load_reason_kind()
+    why = _REASONS[_reason_path()][2]
+    return why and ("Ops's word list for holds (%s) can't be used, so a new time hold gets no clock kind and stored ones"
+                    ' stay: %s' % (os.path.basename(_reason_path()), why))
 
 
 # ---------------------------------------------------------------- parsing
@@ -233,11 +292,11 @@ def read_receipt(line, now):
     return {'close_ref': m.group(1).strip(), 'read_at': read_time(m.group('body'), s[m.end():], now)}
 
 
-def receipt_text(read_at):
+def receipt_text(read_at, note=None):
     """The one receipt wq writes: (read 9:05 AM Mar 2, no row)."""
     t = datetime.fromisoformat(read_at).astimezone(wq.ZONE)
-    return '(read %d:%02d %s %s %d, no row)' % (t.hour % 12 or 12, t.minute, 'AM' if t.hour < 12 else 'PM',
-                                               MONTH_NAMES[t.month - 1], t.day)
+    return '(read %d:%02d %s %s %d, no row%s)' % (t.hour % 12 or 12, t.minute, 'AM' if t.hour < 12 else 'PM',
+                                                 MONTH_NAMES[t.month - 1], t.day, ': ' + note if note else '')
 
 
 def parse_bullet(line):
@@ -337,6 +396,8 @@ def gate_from_gc(gc, g, notes_dir, now):
         return {'kind': 'row', 'arg': '%s:%s' % (g[1], g[2]), 'text': 'row %s %s' % (g[1], g[2]),
                 'due': due, 'after': None}
     if kind == 'boss':
+        if g[1] and wq.ASK_ARG.fullmatch(g[1].lower()):
+            g = (g[0], g[1].lower())
         return {'kind': 'boss', 'arg': g[1], 'text': 'boss %s' % g[1] if g[1] else 'boss',
                 'due': due, 'after': None}
     if kind == 'launch':
@@ -349,7 +410,21 @@ def gate_from_gc(gc, g, notes_dir, now):
 
 
 def gate_sig(gates):
-    return [(g['kind'], g['arg'], g['after']) for g in gates]
+    """What each gate waits on, as its tag can say it."""
+    out = []
+    for g in gates:
+        kind, arg, after = g['kind'], g['arg'], g['after']
+        if kind == 'boss':
+            kind, arg = ('file' if arg and os.sep in arg else 'boss'), arg or None
+        elif kind == 'time':
+            arg = str(int(arg) // 60)
+        out.append((kind, arg, None if after is None else int(after) // 60))
+    return out
+
+
+def gate_words(gates):
+    """Each gate's tag as a Status writes it, in order: what the Status must still say after a note is added."""
+    return [' '.join((g['text'] or '').split()).lower() for g in gates]
 
 
 def _retext_gates(c, active, parsed):
@@ -378,7 +453,14 @@ def _set_unread(c, source, team, ref, text, why, now):
 
 
 HOLD_OF_GATE = {'row': 'work', 'file': 'work', 'merge': 'work', 'boss': 'boss', 'time': 'clock'}
-RHYTHM_WORDS = re.compile(r'\b(weekly|monthly|daily)\b', re.I)
+# Ops's kind for a time reason -> (hold_kind, hold_clock). Any other answer (other work,
+# team order, shared machine, none) leaves the clock kind empty: nothing is guessed.
+CLOCK_OF_REASON = {'measurement window': ('clock', 'window'), 'proof run': ('clock', 'proof'),
+                   'rhythm': ('clock', 'rhythm'), 'boss': ('clock', 'boss_date'),
+                   'outside date': ('clock', 'outside'), 'sleep mode': ('sleep', None)}
+TIME_HEAD = re.compile(r'^time\s+\d{4}-\d\d-\d\d(?:\s+\d{1,2}:\d\d)?\s*', re.I)
+# How an import's own reason starts: the words of a gate tag, and the kinds it gives them.
+IMPORTED_REASON = re.compile(r'^(?:(?P<clock>time \d{4}-\d\d-\d\d)|(?P<boss>boss\b)|(?:row|file|merge) \S)')
 GATE_TAG = re.compile(r'\[gate:\s*([^\]]*)\]', re.I)   # gate_check's TAG
 
 
@@ -407,10 +489,33 @@ def hold_of_gates(gates, status):
         return dict(wq.NO_HOLD)
     kind = kinds.pop()
     clock = None
-    if kind == 'clock' and all(RHYTHM_WORDS.search(g.get('text') or '') for g in gates):
-        clock = 'rhythm'
+    if kind == 'clock':
+        read = load_reason_kind()
+        said = set(CLOCK_OF_REASON.get(read(TIME_HEAD.sub('', g.get('text') or ''))) if read else None for g in gates)
+        if len(said) == 1 and None not in said:
+            kind, clock = said.pop()
     reason = '; '.join(' '.join((g.get('text') or '').split()) for g in gates).strip() or None
     return {'hold_kind': kind, 'hold_clock': clock, 'hold_reason': reason}
+
+
+def hold_is_imported(c, iid, it):
+    """True when an import wrote this hold: it says what a gate tag says, with the
+    kind an import gives those words, and no wq command wrote these same values."""
+    m = IMPORTED_REASON.match(it['hold_reason'] or '')
+    if not m:
+        return False
+    if it['hold_kind'] not in (('clock', 'sleep') if m.group('clock') else ('boss',) if m.group('boss') else ('work',)):
+        return False
+    have = dict((k, it[k]) for k in wq.HOLD_COLS)
+    for e in c.execute("SELECT proof FROM events WHERE item_id=? AND proof IS NOT NULL AND action NOT IN"
+                       " ('import', 'import_change', 'import_repair', 'file_import')", (iid,)):
+        try:
+            p = json.loads(e['proof'])
+        except ValueError:
+            return False
+        if isinstance(p, dict) and have in (p.get('hold'), p.get('new')):
+            return False
+    return True
 
 
 def _fill_hold(c, iid, ref, now, who, st, parsed=None):
@@ -419,8 +524,9 @@ def _fill_hold(c, iid, ref, now, who, st, parsed=None):
     import_change event, whose proof names 'hold' as the change: the
     clock check reads only a 'status_text' change there as the team moving the
     row. A stated hold is never touched here."""
-    it = c.execute('SELECT state, hold_kind, status_text FROM items WHERE id=?', (iid,)).fetchone()
-    if it['state'] != 'blocked' or it['hold_kind']:
+    it = c.execute('SELECT state, hold_kind, hold_clock, hold_reason, status_text FROM items WHERE id=?',
+                   (iid,)).fetchone()
+    if it['state'] != 'blocked':
         return
     active = wq.active_gates(c, iid)
     if parsed is not None and gate_sig(active) == gate_sig(parsed):
@@ -428,11 +534,19 @@ def _fill_hold(c, iid, ref, now, who, st, parsed=None):
     h = hold_of_gates(active, it['status_text'])
     if not h['hold_kind']:
         return
+    old = dict((k, it[k]) for k in wq.HOLD_COLS)
+    if it['hold_kind']:
+        if h == old or (h['hold_reason'] == old['hold_reason'] and h['hold_kind'] == 'clock' and not h['hold_clock']):
+            return                                  # the same words never lose the kind they have
+        if not hold_is_imported(c, iid, it):
+            return
     c.execute('UPDATE items SET hold_kind=?, hold_clock=?, hold_reason=? WHERE id=?',
               (h['hold_kind'], h['hold_clock'], h['hold_reason'], iid))
     wq.add_event(c, now, who, 'import_change', item_id=iid, frm='blocked', to='blocked',
-                 why='hold read from its gates (rule 9)', proof={'row': ref, 'changed': ['hold'], 'hold': h})
-    st['holds_filled'] = st.get('holds_filled', 0) + 1
+                 why='hold read from its gates (rule 9)',
+                 proof=dict({'row': ref, 'changed': ['hold'], 'hold': h}, **({'old': old} if old['hold_kind'] else {})))
+    k = 'holds_reread' if old['hold_kind'] else 'holds_filled'
+    st[k] = st.get(k, 0) + 1
 
 
 def _apply_state(c, item, m, team, now, status=None):
@@ -554,6 +668,8 @@ def import_team(c, gc, team, data, path, notes_dir, now, who):
                 cols = sorted(upd)
                 c.execute('UPDATE items SET %s WHERE id=?' % ', '.join('%s=?' % k for k in cols),
                           [upd[k] for k in cols] + [iid])
+                if frm == 'blocked' and upd.get('state', frm) != 'blocked':
+                    wq.record_gates_met(c, iid, now, 'import_change', upd['state'])
                 wq.add_event(c, now, who, 'import_change', item_id=iid, frm=frm,
                              to=upd.get('state', frm), why='%s changed' % os.path.basename(path),
                              proof={'row': ref, 'changed': changed, 'status': status,
@@ -680,12 +796,19 @@ def import_team(c, gc, team, data, path, notes_dir, now, who):
                 st['inbox_changed'] += 1
         bseen.add(bid)
         inbox_ids[(rec['bkey'], rec['bseq'])] = bid
+    gone_ids = []
     for r in c.execute('SELECT * FROM inbox WHERE to_team=? AND in_file=1', (team,)).fetchall():
         if r['id'] not in bseen:
             c.execute('UPDATE inbox SET in_file=0, updated=? WHERE id=?', (now, r['id']))
             wq.add_event(c, now, who, 'inbox_import_gone', inbox_id=r['id'], frm=r['state'], to=r['state'],
                          why='no longer in %s' % os.path.basename(path))
             st['inbox_gone'] += 1
+            gone_ids.append(r['id'])
+    import workdb_repairs
+    n = workdb_repairs.reconcile_gone(c, team, gone_ids, now, who)
+    if n:
+        st.setdefault('inbox_reconciled', 0)
+        st['inbox_reconciled'] += n
 
     # the layout: every line, in order
     c.execute('DELETE FROM doc_lines WHERE team=?', (team,))
@@ -1304,6 +1427,14 @@ def refused_out(out, notes_dirs):
     return None
 
 
+def other_folder(conn, db, notes):
+    """Refuse to read another folder's queue files into the live database: they would count as the teams' own changes. A copy of the database takes any folder, and so does the live one once its old folder is gone (it was moved)."""
+    r = conn.execute("SELECT value FROM meta WHERE key='notes_dir'").fetchone()
+    if r and os.path.isdir(r['value']) and not wq.same_file(r['value'], notes) and wq.is_live(db):
+        raise wq.Refused('the live database reads its queue files from %s, not %s. To try another folder, import into a'
+                         ' copy with --db. If you moved to the new folder for good, rename or remove the old one first. Nothing written' % (r['value'], notes))
+
+
 def guarded_notes_dirs(conn=None, extra=()):
     dirs = [DEFAULT_NOTES] + [x for x in extra if x]
     if conn is not None:
@@ -1353,13 +1484,16 @@ def writer_gate_text(c, g):
 
 def canonical_status(c, item, gates):
     s = item['state']
+    note = wq.note_of(c, item)   # wq's --note, kept until the row's next move
     if s == 'blocked':
+        if note:
+            return 'blocked (needs: %s) [gate: %s]' % (note, '; '.join(writer_gate_text(c, g) for g in gates))
         if any(g['kind'] == 'prose' for g in gates):
             return 'blocked (%s)' % '; '.join(g['text'] or '' for g in gates)
         return 'blocked [gate: %s]' % '; '.join(writer_gate_text(c, g) for g in gates)
     # Words every file reader already knows: gate_check counts 'withdrawn' as closed, and
     # 'dropped' is closed for nobody but the importer. 'failed' stays: a failed row is not closed.
-    return {'in_progress': 'in progress', 'dropped': 'withdrawn'}.get(s, s)
+    return {'in_progress': 'in progress', 'dropped': 'withdrawn'}.get(s, s) + (' ' + note if note else '')
 
 
 def render_row(c, item):
@@ -1378,13 +1512,14 @@ def render_bullet(c, e):
     if e['line_raw'] is not None and e['state'] == e['line_state']:
         return e['line_raw']
     core = e['bkey'] or e['text']
+    note = wq.note_of(c, inbox_id=e['id'])
     if e['state'] == 'moved':
         it = c.execute('SELECT * FROM items WHERE id=?', (e['moved_item'],)).fetchone()
-        return '- (moved to row %s) ~~%s~~' % (it['row_label'], core)
+        return '- (moved to row %s%s) ~~%s~~' % (it['row_label'], ': ' + note if note else '', core)
     if e['state'] == 'closed' and e['close_how'] == 'read' and e['read_at']:
-        return '- %s ~~%s~~' % (receipt_text(e['read_at']), core)
+        return '- %s ~~%s~~' % (receipt_text(e['read_at'], note), core)
     if e['state'] == 'closed':
-        return '- ~~%s~~' % core
+        return '- %s~~%s~~' % ('(%s) ' % note if note else '', core)
     return '- %s' % core
 
 
@@ -1394,44 +1529,81 @@ def render_team_lines(c, team):
     to check that a change moved only its own lines."""
     if c.execute('SELECT 1 FROM docs WHERE team=?', (team,)).fetchone() is None:
         raise wq.WqError('no queue file for %s was ever imported' % team)
-    out, last_row, last_bullet, inbox_at, table_at = [], None, None, None, None
-    for d in c.execute('SELECT * FROM doc_lines WHERE team=? ORDER BY pos', (team,)).fetchall():
+    out, last_row, last_bullet, inbox_at, first_bullet, keys, table_at = [], None, None, None, None, set(), None
+    live_last, below, lows = None, set(), []   # the live Inbox's last bullet; the words of every bullet under a heading below it
+    in_first = False
+    doc = c.execute('SELECT * FROM doc_lines WHERE team=? ORDER BY pos', (team,)).fetchall()
+    heads = [d for d in doc if d['kind'] == 'text' and d['text'].startswith('## Inbox')]   # parse_queue's own test
+    live = next((d['pos'] for d in heads if d['text'].strip() == '## Inbox'), heads[0]['pos'] if heads else None)
+    for d in doc:
         if d['kind'] == 'text':
             cont = last_bullet is not None and last_bullet == len(out) and d['text'][:1] in (' ', '\t') \
                 and d['text'].strip() != ''
             out.append((('text', d['pos']), d['text']))
             if cont:
                 last_bullet = len(out)
+                if in_first:
+                    live_last = len(out)
             if table_at is None and set(d['text'].strip()) == set('|-'):
                 table_at = len(out)
-            if inbox_at is None and d['text'].strip().lower().startswith('## inbox'):
-                inbox_at = len(out)  # an empty Inbox takes its first bullet right after the heading
+            if d['text'].startswith('## '):
+                in_first = d['pos'] == live
+                if in_first:
+                    inbox_at = len(out)  # an empty Inbox takes its first bullet right after the heading
         elif d['kind'] == 'row':
             out.append((('item', d['item_id']),
                         render_row(c, c.execute('SELECT * FROM items WHERE id=?', (d['item_id'],)).fetchone())))
             last_row = len(out)
         else:
-            out.append((('inbox', d['inbox_id']),
-                        render_bullet(c, c.execute('SELECT * FROM inbox WHERE id=?', (d['inbox_id'],)).fetchone())))
+            if first_bullet is None and in_first:   # an older Inbox section never takes a new ask
+                first_bullet = len(out)
+            e = c.execute('SELECT * FROM inbox WHERE id=?', (d['inbox_id'],)).fetchone()
+            out.append((('inbox', d['inbox_id']), render_bullet(c, e)))
+            keys.add(e['bkey'])
             last_bullet = len(out)
-    # rows and Inbox asks added with wq since the import, after the last of their kind
+            if in_first:
+                live_last = len(out)
+            elif inbox_at is not None:
+                below.add(e['bkey'])
     new_rows = [(('item', r['id']), render_row(c, r)) for r in c.execute(
         "SELECT * FROM items i WHERE kind='row' AND team=? AND NOT EXISTS (SELECT 1 FROM doc_lines d"
         " WHERE d.item_id = i.id) AND NOT EXISTS (SELECT 1 FROM events e WHERE e.item_id = i.id"
-        " AND e.action IN ('import', 'import_gone')) ORDER BY row_no, id", (team,)).fetchall()]
-    new_bullets = [(('inbox', r['id']), render_bullet(c, r)) for r in c.execute(
-        'SELECT * FROM inbox b WHERE to_team=? AND bkey IS NULL AND NOT EXISTS (SELECT 1 FROM doc_lines d'
-        ' WHERE d.inbox_id = b.id) ORDER BY id', (team,)).fetchall()]
+        " AND e.action IN ('import', 'import_gone', 'archive')) ORDER BY row_no, id", (team,)).fetchall()]
+    tops, twins = [], []
+    for r in c.execute('SELECT * FROM inbox b WHERE to_team=? AND bkey IS NULL AND NOT EXISTS (SELECT 1 FROM'
+                       ' doc_lines d WHERE d.inbox_id = b.id) ORDER BY id', (team,)).fetchall():
+        line = render_bullet(c, r)
+        k = bullet_key(line)
+        (lows if k in below else twins if k in keys else tops).append((('inbox', r['id']), line))
+        keys.add(k)
     # insert at the later place first, so the earlier place's index still holds
     adds = []
-    if new_bullets:
-        adds.append((last_bullet if last_bullet is not None else (inbox_at if inbox_at is not None else len(out)),
-                     new_bullets))
+    under = inbox_at if inbox_at is not None else len(out)
+    if lows:
+        adds.append((last_bullet, lows))
+    if twins:
+        adds.append((live_last if live_last is not None else under, twins))
+    if tops:
+        adds.append((first_bullet if first_bullet is not None else under, tops[::-1]))
     if new_rows:
         adds.append((last_row if last_row is not None else (table_at if table_at is not None else len(out)), new_rows))
     for at, lines in sorted(adds, key=lambda x: -x[0]):
         out[at:at] = lines
     return out
+
+
+def old_place(lines, key):
+    """True when this bullet sits under an Inbox heading that isn't the live one, where nobody looks for a new ask."""
+    heads = [t for k, t in lines if k[0] == 'text' and t.startswith('## Inbox')]
+    live = next((t for t in heads if t.strip() == '## Inbox'), heads[0] if heads else None)
+    under, seen = None, False                                             # the first heading with the live one's words
+    for k, t in lines:
+        if k[0] == 'text' and t.startswith('## '):
+            under = t == live and not seen
+            seen = seen or under
+        elif k == key:
+            return live is not None and not under
+    return False
 
 
 def render_team(c, team):
@@ -1449,11 +1621,13 @@ def _since(args, now):
 def cmd_import(args, ctx):
     who = args.who or os.environ.get('WQ_WHO') or IMPORT_WHO
     now = wq.now_of(args)
-    notes = os.path.abspath(args.notes_dir)
+    notes = os.path.realpath(args.notes_dir)     # the folder itself: a link to it may go one day
     if not os.path.isdir(notes):
         raise wq.WqError('no notes folder at %s' % notes)
     gc = load_gate_check(args.gate_check)
+    fault = word_list_fault()   # read before any transaction: a slow file holds up no other writer
     conn = wq.connect(args.db, ctx)
+    other_folder(conn, args.db, notes)
     files, problems, counts = {}, {}, {}
     for team in TEAMS:
         path = os.path.join(notes, 'cos-queue-%s.md' % team)
@@ -1479,12 +1653,14 @@ def cmd_import(args, ctx):
         ' value=excluded.value', (notes,)))
     summ = summary(conn)
     payload = {'ok': not problems, 'files': files, 'problems': problems, 'counts': counts,
-               'asks': ask_counts, 'summary': summ, 'busy_retries': ctx.busy_retries}
+               'asks': ask_counts, 'summary': summ, 'busy_retries': ctx.busy_retries, 'word_list': fault}
     lines = ['%s: %s %s' % (t, files[t], json.dumps(counts.get(t, problems.get(t, '')), sort_keys=True))
              for t in TEAMS]
     if ask_counts is not None:
         lines.append('asks: %s' % json.dumps(ask_counts, sort_keys=True))
     lines.append('unread: %d' % len(summ['unread']))
+    if fault:
+        lines.append(fault)
     wq.emit(args, payload, lines)
     return 0 if not problems else 1
 

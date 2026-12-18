@@ -60,6 +60,7 @@ MOVES = {
 # Moving back from a closed state needs a reason; the reason is logged.
 REASON_NEEDED = {('done', 'ready'), ('failed', 'ready'), ('dropped', 'ready')}
 
+ASK_ARG = re.compile(r'a-[1-9]\d*')
 GATE_KINDS = ('time', 'file', 'merge', 'row', 'boss', 'launch')   # what wq block takes
 STORED_GATE_KINDS = GATE_KINDS + ('prose',)              # 'prose': the importer could not read it
 DEFAULT_CARDS_DIR = os.path.join(kitconf.STATE, 'cards')
@@ -586,10 +587,39 @@ def hold_stated(sets):
         return False
 
 
+def ask_outcome(conn, ask_id):
+    """None while it has no
+    answer, and for an imported one, whose record says it in words only."""
+    r = conn.execute("SELECT p.what FROM boss_events p JOIN asks a ON a.id=p.ref_id WHERE p.tbl='asks'"
+                     " AND p.ref_id=? AND a.state='answered' AND p.what IN ('answer_yes', 'answer_no')"
+                     " ORDER BY p.id DESC LIMIT 1", (ask_id,)).fetchone()
+    return None if r is None else r[0][len('answer_'):]
+
+
+def standing_no(conn, item):
+    """An ask they answered no to that held this row, when nothing has opened the row since (the COS,
+    or the row's own file). None without one. A yes on another ask doesn't undo it: the COS opens the row."""
+    nos = conn.execute(
+        "SELECT p.ref_id, p.at FROM boss_events p WHERE p.tbl='asks' AND p.what='answer_no'"
+        " AND (p.ref_id IN (SELECT ask_id FROM ask_holds WHERE team=? AND row_label=?)"
+        "  OR p.ref_id IN (SELECT a.id FROM asks a JOIN gates g ON g.arg IN (a.id, a.card_id)"
+        "                  WHERE g.item_id=? AND g.kind='boss')) ORDER BY p.id DESC",
+        (item['team'], item['row_label'], item['id'])).fetchone()
+    if nos is None:
+        return None
+    at = datetime.fromisoformat(nos['at']).timestamp()
+    opened = conn.execute("SELECT 1 FROM events WHERE item_id=? AND to_state IN ('ready', 'in_progress') AND ts>?",
+                          (item['id'], at)).fetchone()
+    return None if opened else nos['ref_id']
+
+
 def still_shut(conn, item):
     """The gate of a row that waited on the boss's word and never got a yes, whatever its state is now. None when there is none."""
-    g = conn.execute("SELECT id, met_at FROM gates WHERE item_id=? AND kind='boss' ORDER BY id DESC LIMIT 1", (item['id'],)).fetchone()
-    return g['id'] if g is not None and g['met_at'] is None else None
+    g = conn.execute("SELECT id, met_at, proof FROM gates WHERE item_id=? AND kind='boss' ORDER BY id DESC LIMIT 1", (item['id'],)).fetchone()
+    # a time set only because the row left blocked is not an answer (record_gates_met)
+    if g is not None and (g['met_at'] is None or json.loads(g['proof'] or '{}').get('how') == 'left_blocked'):
+        return g['id']
+    return None
 
 
 def move_item(conn, item, to, action, who, why, now, sets=None, proof=None):
@@ -602,8 +632,11 @@ def move_item(conn, item, to, action, who, why, now, sets=None, proof=None):
         raise Refused('%s: moving back from %s needs a reason (--why)' % (label(item), frm))
     if to == 'blocked' and not hold_stated(sets):
         raise Refused(HOLD_REFUSED)
+    no = standing_no(conn, item) if to in ('ready', 'in_progress') and (who or '').strip().lower() != 'cos' else None
+    if no:
+        raise Refused('%s: their answer was no to %s, which held this row. Only the COS can open it again' % (label(item), no))
     if to in ('ready', 'in_progress') and still_shut(conn, item):
-        if (who or '').lower() != 'cos':
+        if (who or '').strip().lower() != 'cos':
             raise Refused('%s: this row waited on their word and never got a yes. Ask the cos to put it to them' % label(item))
         conn.execute('UPDATE gates SET met_at=?, proof=? WHERE id=?', (now, json.dumps({'kind': 'boss', 'opened_by': 'cos', 'why': why}), still_shut(conn, item)))
     upd = {'state': to, 'updated': now}
@@ -637,7 +670,19 @@ def move_item(conn, item, to, action, who, why, now, sets=None, proof=None):
         raise Refused('%s changed under us; try again' % label(item))
     ev = add_event(conn, now, who, action, item_id=item['id'], frm=frm, to=to, why=why,
                    proof=proof)
+    if frm == 'blocked' and to != 'blocked':
+        record_gates_met(conn, item['id'], now, action, to, ev)
     return ev
+
+
+def record_gates_met(conn, item_id, now, by, to, event=None):
+    """A gate wq gates
+    already met keeps its own proof."""
+    proof = {'source': 'recorded', 'how': 'left_blocked', 'by': by, 'to': to}
+    if event is not None:
+        proof['event'] = event
+    conn.execute('UPDATE gates SET met_at=?, proof=? WHERE item_id=? AND released=? AND met_at IS NULL',
+                 (now, json.dumps(proof, sort_keys=True), item_id, now))
 
 
 # ---------------------------------------------------------------- output
@@ -899,9 +944,49 @@ def cmd_add(args, ctx):
     return 0
 
 
-def _simple_move(args, ctx, action, to, sets_fn=None, check=None, why_required=False):
+NOTE_CAP = 2000
+
+
+def read_note(text, receipt=False):
+    """--note: the words a queue file shows after the bare state, or in an Inbox strike's
+    receipt. One line, and nothing that would cut the cell or the strike short."""
+    if text is None:
+        return None
+    note = ' '.join(text.split())
+    if not note:
+        raise Refused('--note is empty')
+    bad = [x for x in (('|', '~~', '(', ')') if receipt else ('|', '~~')) if x in note]
+    if bad:
+        raise Refused('--note can\'t hold %s: the line would not read back' % ' or '.join(bad))
+    if re.search(r'\[\s*gate\b', note, re.I) or re.search(r'\bEarlier:\s*\(', note):
+        raise Refused("--note can't hold a [gate: ...] tag or 'Earlier: (': say it in plain words")
+    if len(note) > NOTE_CAP:
+        raise Refused('--note is %d characters; the limit is %d' % (len(note), NOTE_CAP))
+    return note
+
+
+def noted(proof, note):
+    """The event's proof with the note in it: no column holds a note, its event does."""
+    return proof if note is None else dict(proof or {}, note=note)
+
+
+def note_of(conn, item=None, inbox_id=None):
+    """The note given with the move that put this item, or this Inbox entry, where it is now."""
+    if item is not None:
+        r = conn.execute('SELECT to_state, proof FROM events WHERE item_id=? AND to_state IS NOT NULL'
+                         ' AND from_state IS NOT to_state ORDER BY id DESC LIMIT 1', (item['id'],)).fetchone()
+        if r is None or r['to_state'] != item['state']:
+            return None
+    else:
+        r = conn.execute("SELECT proof FROM events WHERE inbox_id=? AND action IN ('inbox_close', 'inbox_read',"
+                         " 'move') ORDER BY id DESC LIMIT 1", (inbox_id,)).fetchone()
+    proof = json.loads(r['proof']) if r is not None and r['proof'] else None
+    return proof.get('note') if isinstance(proof, dict) else None
+
+
+def _simple_move(args, ctx, action, to, sets_fn=None, check=None, why_required=False, check_in=None):
     who, now = need_who(args), now_of(args)
-    why = args.why
+    why, note = args.why, read_note(args.note)
     if why_required and not (why and why.strip()):
         raise Refused('%s needs a reason (--why)' % action)
     conn = connect(args.db, ctx)
@@ -910,8 +995,10 @@ def _simple_move(args, ctx, action, to, sets_fn=None, check=None, why_required=F
         item = get_item(c, args.item)
         if check:
             check(item)
+        if check_in:
+            check_in(c, item)
         sets, proof = sets_fn(item, now) if sets_fn else (None, None)
-        ev = move_item(c, item, to, action, who, why, now, sets=sets, proof=proof)
+        ev = move_item(c, item, to, action, who, why, now, sets=sets, proof=noted(proof, note))
         return item['id'], item['state'], ev
     iid, frm, ev = run_tx(conn, ctx, tx)
     p = item_change_payload(conn, ctx, iid, ev, action)
@@ -930,10 +1017,13 @@ def _rows_only(action):
 
 def cmd_start(args, ctx):
     who = need_who(args)
+    if args.standing and args.lease_min:
+        raise WqError('give --standing or --lease-min, not both')
     lease = args.lease_min * 60 if args.lease_min else DEFAULT_LEASE_S
 
     def sets(item, now):
-        return {'held_by': who, 'lease_until': now + lease}, {'lease_until': now + lease}
+        until = None if args.standing else now + lease   # no lease: work of weeks never shows as lapsed
+        return {'held_by': who, 'lease_until': until}, {'lease_until': until}
     return _simple_move(args, ctx, 'start', 'in_progress', sets_fn=sets)
 
 
@@ -992,6 +1082,25 @@ def reason_problem(reason):
     if bad:
         return 'a time gate reason cannot hold %s (it would break the [gate: ...] tag)' % ' '.join(
             repr(ch) for ch in bad)
+    if EARLIER.search(r):
+        return "a time gate reason cannot hold 'Earlier: (' (what follows it reads as the row's history)"
+    return None
+
+
+EARLIER = re.compile(r'\bEarlier:\s*\(', re.I)     # a Status keeps its old words after this (gate_check's HISTORY)
+
+
+FILE_GATE = re.compile(r'[\w.-]+\.(?:md|tsv|json)', re.I)   # the names gate_check's parse() takes in a file gate
+
+
+def name_problem(kind, arg):
+    name = os.path.basename(arg)
+    if kind == 'file' or os.sep in arg:              # a record file comes here as a full path (resolve_note)
+        if not FILE_GATE.fullmatch(name):
+            return ('a gate cannot name the file %r: gate_check reads letters, digits, _ . and - only,'
+                    ' ending .md, .tsv or .json' % name)
+    elif arg and not re.fullmatch(r'[\w-]+', arg):
+        return 'a boss gate takes a card id, an ask (a-<n>) or a record file, not %r' % arg
     return None
 
 
@@ -1080,6 +1189,11 @@ def read_block_gates(args, now):
             if not re.fullmatch(r'#?\d+|' + ROW_REF, arg.strip()):
                 raise WqError('a row gate takes an item id or team:row, not %r' % arg)
             arg = arg.strip().lstrip('#')
+        elif kind == 'boss':
+            arg = arg.strip()
+        why_not = name_problem(kind, arg) if kind in ('file', 'boss') else None
+        if why_not:
+            raise Refused(why_not)
         out.append({'kind': kind, 'arg': arg, 'due': due, 'after': after,
                     'text': gate_text(kind, arg, after, reason)})
     return out
@@ -1102,7 +1216,7 @@ def cmd_block(args, ctx):
     hold = block_hold(args)
     now = now_of(args)
     gates = read_block_gates(args, now)
-    who, why = need_who(args), args.why
+    who, why, note = need_who(args), args.why, read_note(args.note)
     conn = connect(args.db, ctx)
 
     def tx(c):
@@ -1113,12 +1227,24 @@ def cmd_block(args, ctx):
                 other = get_item(c, g['arg'])
                 if other['id'] == item['id']:
                     raise Refused('%s cannot wait on itself' % label(item))
+                named = other['kind'] == 'row' and not (other['row_seq'] or 1) > 1
+                if named:
+                    g['arg'] = row_ref(other)
+                    g['text'] = gate_text('row', g['arg'])
+                elif item['kind'] == 'row':
+                    raise Refused("a row's gate cannot name %s: gate_check reads a team and a row number only%s" % (
+                        label(other), ', and this number is used twice' if other['kind'] == 'row' else ''))
+            elif item['kind'] == 'row' and (args.write_through or args.wt_dry_run) and os.sep in (g['arg'] or ''):
+                homes = [os.path.realpath(d) for d in (NOTES_DIR, args.wt_notes_dir) if d]
+                if os.path.realpath(os.path.dirname(g['arg'])) not in homes:
+                    raise Refused("a row's gate names a file in the notes folder itself, not one in %s: nothing would"
+                                  ' find it there' % os.path.dirname(g['arg']))
         if item['state'] not in MOVES or 'blocked' not in MOVES[item['state']]:
             raise Refused('%s: move %s -> blocked is not allowed' % (label(item), item['state']))
         insert_gates(c, item['id'], gates, now)
         proof = {'gates': [dict((k, g[k]) for k in ('kind', 'arg', 'due', 'after')) for g in gates],
                  'hold': hold}
-        ev = move_item(c, item, 'blocked', 'block', who, why, now, sets=hold, proof=proof)
+        ev = move_item(c, item, 'blocked', 'block', who, why, now, sets=hold, proof=noted(proof, note))
         return item['id'], item['state'], ev
     iid, frm, ev = run_tx(conn, ctx, tx)
     p = item_change_payload(conn, ctx, iid, ev, 'block')
@@ -1292,9 +1418,14 @@ def cmd_inbox(args, ctx):
     if args.inbox_cmd == 'read':
         return _inbox_read(args, ctx, conn, who, now)
     # close
-    ref = (args.ref or '').strip()
+    ref, note = (args.ref or '').strip(), read_note(args.note, receipt=True)
     if not ref:
         raise Refused('closing an inbox ask needs a reference or reason')
+    if note:
+        import queue_import as qi
+        if qi.read_receipt('- (%s) ~~ask~~' % note, now):
+            raise Refused("--note reads as a rule 2 receipt ('read ..., no row'), so the next import would lose how"
+                          ' this was closed: use `inbox read`, or other words')
 
     def tx(c):
         row = c.execute('SELECT * FROM inbox WHERE id=?', (args.id,)).fetchone()
@@ -1308,7 +1439,7 @@ def cmd_inbox(args, ctx):
             raise Refused('inbox %d changed under us; try again' % row['id'])
         ev = add_event(c, now, who, 'inbox_close', inbox_id=row['id'], frm='new', to='closed',
                        why=args.why or '%s %s' % (args.how, ref),
-                       proof={'how': args.how, 'ref': ref})
+                       proof=noted({'how': args.how, 'ref': ref}, note))
         return row['id'], ev
     bid, ev = run_tx(conn, ctx, tx)
     row = item_dict(conn.execute('SELECT * FROM inbox WHERE id=?', (bid,)).fetchone())
@@ -1324,7 +1455,8 @@ EXPECTS_NONE = re.compile(r'expects:\s*none\b', re.I)
 def _inbox_read(args, ctx, conn, who, now):
     import queue_import as qi
     read_at = datetime.fromtimestamp(now - now % 60, ZONE).isoformat(timespec='seconds')
-    receipt = qi.receipt_text(read_at)
+    note = read_note(args.note, receipt=True)
+    receipt = qi.receipt_text(read_at, note)
 
     def tx(c):
         row = c.execute('SELECT * FROM inbox WHERE id=?', (args.id,)).fetchone()
@@ -1338,7 +1470,7 @@ def _inbox_read(args, ctx, conn, who, now):
             raise Refused('inbox %d changed under us; try again' % row['id'])
         ev = add_event(c, now, who, 'inbox_read', inbox_id=row['id'], frm='new', to='closed',
                        why=args.why or 'read, no row (rule 2)',
-                       proof={'how': 'read', 'ref': receipt, 'read_at': read_at})
+                       proof=noted({'how': 'read', 'ref': receipt, 'read_at': read_at}, note))
         return row['id'], ev
     bid, ev = run_tx(conn, ctx, tx)
     row = item_dict(conn.execute('SELECT * FROM inbox WHERE id=?', (bid,)).fetchone())
@@ -1350,7 +1482,7 @@ def _inbox_read(args, ctx, conn, who, now):
 
 
 def cmd_move(args, ctx):
-    who, now = need_who(args), now_of(args)
+    who, now, note = need_who(args), now_of(args), read_note(args.note, receipt=True)
     conn = connect(args.db, ctx)
 
     def tx(c):
@@ -1377,7 +1509,7 @@ def cmd_move(args, ctx):
                   (iid, now, b['id']))
         ev = add_event(c, now, who, 'move', item_id=iid, inbox_id=b['id'], to='ready',
                        why=args.why or 'moved from inbox %d' % b['id'],
-                       proof={'inbox_from': 'new', 'inbox_to': 'moved', 'row': row_no})
+                       proof=noted({'inbox_from': 'new', 'inbox_to': 'moved', 'row': row_no}, note))
         return iid, ev
     iid, ev = run_tx(conn, ctx, tx)
     p = item_change_payload(conn, ctx, iid, ev, 'move')
@@ -1414,13 +1546,18 @@ def check_gate(conn, gate, now, merged, merged_err, cards_dir=None):
         return 'waiting', 'until %s' % fmt_time(t)
     if kind == 'boss' and not arg:
         return 'waiting', "needs the boss's word (no card or record named)"
-    if kind == 'boss' and re.fullmatch(r'a-[1-9]\d*', arg or ''):
+    if kind == 'boss' and ASK_ARG.fullmatch(arg):
         a = conn.execute('SELECT state, answered_at, record_file FROM asks WHERE id=?', (arg,)).fetchone()
         if a is None:
             return 'unreadable', 'there is no ask %s' % arg
-        if a['state'] == 'answered':
+        if a['state'] != 'answered':
+            return 'waiting', 'ask %s is %s' % (arg, a['state'])
+        said = ask_outcome(conn, arg)
+        if said == 'yes':
             return 'met', {'kind': 'boss', 'ask': arg, 'record': a['record_file'], 'answered_at': a['answered_at']}
-        return 'waiting', 'ask %s is %s' % (arg, a['state'])
+        if said == 'no':
+            return 'waiting', 'their answer was no to %s: drop the row, or ask the COS' % arg
+        return 'unreadable', 'ask %s is answered, but nothing says yes or no: read %s' % (arg, a['record_file'])
     if kind == 'boss' and not os.path.isabs(arg):
         # a card id, as gate_check reads it: open once the card is no longer open
         path = os.path.join(cards_dir or DEFAULT_CARDS_DIR, '%s.json' % arg)
@@ -1434,6 +1571,8 @@ def check_gate(conn, gate, now, merged, merged_err, cards_dir=None):
             return 'unreadable', 'cannot read card %s: %s' % (path, e)
         if card.get('state') == 'open':
             return 'waiting', 'card %s is open' % arg
+        if card.get('outcome') == 'no':
+            return 'waiting', 'Boss said no on card %s: drop the row, or ask the COS' % arg
         return 'met', {'kind': 'boss', 'card': arg, 'state': card.get('state'),
                        'mtime': int(st.st_mtime)}
     if kind in ('file', 'boss'):
@@ -1554,7 +1693,8 @@ def cmd_gates(args, ctx):
         merged_err = 'no --merged-file given (wq reads no network)'
     cards_dir = args.cards_dir
     conn = connect(args.db, ctx)
-    blocked = conn.execute("SELECT * FROM items WHERE state='blocked' ORDER BY id").fetchall()
+    blocked = conn.execute("SELECT * FROM items i WHERE state='blocked' AND NOT (in_file=0 AND EXISTS (SELECT 1 FROM"
+                           " events e WHERE e.item_id=i.id AND e.action='import_gone')) ORDER BY id").fetchall()
     opened, waiting, unreadable = [], [], []
     for item in blocked:
         verdict, gates, results = check_item_gates(conn, item, now, merged, merged_err, cards_dir)
@@ -1583,6 +1723,7 @@ def cmd_gates(args, ctx):
             for g, (_, info2) in zip(gates2, results2):
                 pr = dict(info2)
                 pr['gate_arg'] = g['arg']
+                pr.update(source='recorded', how='gate_pass')
                 proofs.append(pr)
                 c.execute('UPDATE gates SET met_at=?, proof=? WHERE id=?',
                           (now, json.dumps(pr, sort_keys=True), g['id']))
@@ -1789,6 +1930,33 @@ def cmd_holds(args, ctx):
     return 0
 
 
+def same_file(a, b):
+    """One file under two names: other capitals, the data volume's path and a hard link included."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:                                        # one of them isn't there yet
+        return os.path.realpath(a) == os.path.realpath(b)
+
+
+def is_live(db):
+    if same_file(db, DEFAULT_DB):
+        return True
+    home = os.path.dirname(os.path.dirname(os.path.realpath(db)))
+    return os.path.exists(os.path.join(home, 'queue', 'wq.py')) and same_file(db, os.path.join(home, 'wq-data', 'queue.db'))
+
+
+def needs_files(args):
+    """A change to the live database must write the queue files too. Asks live only
+    in the database, so adding or closing one needs no file."""
+    if not hasattr(args, 'write_through') or args.write_through or args.wt_dry_run:
+        return
+    if args.cmd == 'close' or (args.cmd == 'add' and args.kind == 'ask'):
+        return
+    if is_live(args.db):
+        raise Refused('this changes the live database but not the queue files. Add --write-through --notes-dir <the'
+                      " notes folder>, or --dry-run with them to look first. Nothing written")
+
+
 def build_parser():
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument('--db', default=DEFAULT_DB, help='database path (default %(default)s)')
@@ -1831,11 +1999,17 @@ def build_parser():
     a.add_argument('--why')
     a.set_defaults(fn=cmd_add)
 
+    note_help = ('the words the Status keeps after the bare state, as: "6:30 PM ZONE Dec 16: filed"; a later move'
+                 ' drops them')
+    receipt_help = 'the words in the strike\'s receipt'
     for name, fn, helptext in (('start', cmd_start, 'take an item, with a lease'),
                                ('renew', cmd_renew, 'renew your lease')):
         s = sub.add_parser(name, parents=[common, wtp], help=helptext)
         s.add_argument('item')
         s.add_argument('--lease-min', type=int)
+        if name == 'start':
+            s.add_argument('--standing', action='store_true', help='no lease: work that stays open for weeks')
+            s.add_argument('--note', help=note_help)
         s.add_argument('--why')
         s.set_defaults(fn=fn)
 
@@ -1855,6 +2029,7 @@ def build_parser():
     b.add_argument('--hold', help='rule 9: what holds it: %s (required)' % ', '.join(HOLD_KINDS))
     b.add_argument('--hold-clock', help='with --hold clock (required then): %s' % ', '.join(HOLD_CLOCKS))
     b.add_argument('--hold-reason', help='why it is held (required)')
+    b.add_argument('--note', help='the needs words: blocked (needs: NOTE) [gate: ...]')
     b.add_argument('--why')
     b.set_defaults(fn=cmd_block, precheck=block_hold)
 
@@ -1878,6 +2053,8 @@ def build_parser():
                                ('ready', cmd_ready, 'make an item ready by hand (--why needed)')):
         s = sub.add_parser(name, parents=[common, wtp], help=helptext)
         s.add_argument('item')
+        if name != 'fail':
+            s.add_argument('--note', help=note_help)
         s.add_argument('--why')
         s.set_defaults(fn=fn)
 
@@ -1905,26 +2082,31 @@ def build_parser():
     ic.add_argument('id', type=int)
     ic.add_argument('how', choices=CLOSE_HOWS)
     ic.add_argument('ref')
+    ic.add_argument('--note', help=receipt_help)
     ic.add_argument('--why')
     ic.set_defaults(fn=cmd_inbox)
     ir = isub.add_parser('read', parents=[common, wtp],
                          help="a note read under rule 2: closes as read, '(read <time>, no row)'")
     ir.add_argument('id', type=int)
+    ir.add_argument('--note', help=receipt_help + ': (read <time>, no row: NOTE)')
     ir.add_argument('--why')
     ir.set_defaults(fn=cmd_inbox)
     il = isub.add_parser('list', parents=[common])
     il.add_argument('--team')
     il.set_defaults(fn=cmd_inbox)
+    import workdb_repairs
+    workdb_repairs.add_parsers(sub, isub, common)
 
     m = sub.add_parser('move', parents=[common, wtp], help='move an Inbox ask to a new row')
     m.add_argument('id', type=int)
     m.add_argument('--row', type=int)
     m.add_argument('--title')
     m.add_argument('--approved-by')
+    m.add_argument('--note', help=receipt_help + ': (moved to row N: NOTE)')
     m.add_argument('--why')
     m.set_defaults(fn=cmd_move)
 
-    g = sub.add_parser('gates', parents=[common, wtp], help='open every blocked item whose wait is met')
+    g = sub.add_parser('gates', parents=[common, wtp], help='a change: open every blocked item whose wait is met (--dry-run shows the first one only; none is opened)')
     g.add_argument('--merged-file', help='local file of merged change numbers; wq never goes online')
     g.add_argument('--cards-dir', help='where boss card ids are read (default %s)' % DEFAULT_CARDS_DIR)
     g.set_defaults(fn=cmd_gates)
@@ -1960,6 +2142,7 @@ def main(argv=None):
         return 0 if not e.code else EXIT_USAGE
     ctx = Ctx()
     try:
+        needs_files(args)
         precheck = getattr(args, 'precheck', None)
         if precheck is not None:
             precheck(args)  # format checks that refuse before any lock, file or database is touched
@@ -1967,7 +2150,7 @@ def main(argv=None):
             # rule 9: before the write-through's lock and import, so a refused send writes nothing
             need_who(args)
             check_send(args, now_of(args))
-        if getattr(args, 'write_through', False) or getattr(args, 'wt_dry_run', False):
+        if args.cmd != 'archive' and (getattr(args, 'write_through', False) or getattr(args, 'wt_dry_run', False)):
             import write_through
             return write_through.run(args, ctx)
         return args.fn(args, ctx)

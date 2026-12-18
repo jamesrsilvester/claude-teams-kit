@@ -191,7 +191,7 @@ class Flow(Kit):
         self.assertTrue(self.status('eng', 1).startswith('withdrawn'))
         self.assertIn('their answer was no: no, too risky', self.wq('show', '1'))
         self.assertNotIn('gate check opens', self.note('cos-queue-eng.md'))
-        self.assertIn('never got a yes', self.wq('ready', '1', '--why', 'x', '--who', 'eng', ok=False))
+        self.assertIn('their answer was no to a-1', self.wq('ready', '1', '--why', 'x', '--who', 'eng', ok=False))
 
     def test_no_team_command_opens_a_row_the_boss_put_off(self):
         self.hold_for_the_boss()

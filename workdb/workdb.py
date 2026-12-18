@@ -64,5 +64,8 @@ def ack(file, words, record, how='typed', **kw):
     return call('boss', 'ack', '--file', file, '--words', words, '--record', record, '--how', how, **kw)
 
 
-def answer(ask_id, words, record, how='typed', **kw):
-    return call('boss', 'answer', ask_id, '--words', words, '--record', record, '--how', how, **kw)
+def answer(ask_id, words, record, outcome, how='typed', **kw):
+    """outcome: 'yes' lets the rows the ask held open, 'no' drops them."""
+    if outcome not in ('yes', 'no'):
+        raise ValueError("outcome is 'yes' or 'no', not %r" % (outcome,))
+    return call('boss', 'answer', ask_id, '--words', words, '--record', record, '--how', how, '--' + outcome, **kw)

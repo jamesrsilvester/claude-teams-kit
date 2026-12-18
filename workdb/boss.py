@@ -56,6 +56,7 @@ def holds_of(conn, ask_id):
 def ask_dict(conn, row):
     d = dict(row)
     d['holds'] = holds_of(conn, d['id'])
+    d['outcome'] = wq.ask_outcome(conn, d['id'])   # yes, no, or None: not answered, or imported in words only
     return d
 
 
@@ -493,10 +494,11 @@ def _regate_in_place(c, item_id, gates, now, boss_was=None):
     active = wq.active_gates(c, item_id)
     keep, used = [], set()
     for g in gates:
-        sig = (g['kind'], g['arg'], g.get('after'))
-        hit = next((a for a in active if a['id'] not in used and (a['kind'], a['arg'], a['after']) == sig), None)
+        sig = qi.gate_sig([dict(g, after=g.get('after'))])
+        hit = next((a for a in active if a['id'] not in used and qi.gate_sig([a]) == sig), None)
         if hit is None and g['kind'] == 'boss':
-            hit = next((a for a in active if a['id'] not in used and a['kind'] == 'boss' and a['arg'] == boss_was), None)
+            hit = next((a for a in active if a['id'] not in used and a['kind'] == 'boss'
+                        and (a['arg'] or None) == boss_was), None)       # a bare gate is stored as '' by wq block
         if hit is not None:
             used.add(hit['id'])
         keep.append((g, hit))
@@ -512,7 +514,7 @@ def _regate_in_place(c, item_id, gates, now, boss_was=None):
             c.execute('INSERT INTO gates (item_id, pos, kind, arg, text, due, after, created)'
                       ' VALUES (?,?,?,?,?,?,?,?)',
                       (item_id, top, g['kind'], g['arg'], g.get('text'), g['due'], g.get('after'), now))
-        elif hit['arg'] != g['arg']:
+        elif qi.gate_sig([hit]) != qi.gate_sig([dict(g, after=g.get('after'))]):     # a time's seconds aren't in its tag: keep them
             c.execute('UPDATE gates SET arg=?, text=? WHERE id=?', (g['arg'], g.get('text'), hit['id']))
     if qi.gate_sig(wq.active_gates(c, item_id)) != qi.gate_sig(gates):
         raise wq.WqError('the gates of item %d did not come out as its Status reads; nothing written' % item_id)
@@ -631,6 +633,7 @@ LEDGER_COLS = ['when_at', 'source', 'record', 'answer', 'team', 'team_pick', 'bo
                'live_at', 'shipped_by', 'live_after']
 LEDGER_KW = dict(delimiter='\t', quoting=csv.QUOTE_NONE, escapechar='\\')
 LEDGER_SOURCE = {'typed': 'typed', 'relayed': 'typed'}
+LEDGER_SAME = ('record', 'answer', 'team', 'boss_words')   # a line with these four the same is the same answer
 LEDGER_WORDS_CAP = 160                 # characters of their words kept
 ZONE = wq.ZONE
 
@@ -670,8 +673,7 @@ def _inside(path, folder):
 
 
 def check_record(notes, record, words):
-    """The record file is in the notes folder and holds their words as given
-    (whitespace collapsed on both sides; letters, case and typos as typed)."""
+    """Returns (path, the line that holds them), so the COS can read it back."""
     if not squash(words):
         raise wq.Refused('an answer needs --words, their words as typed')
     if not (record or '').strip():
@@ -683,13 +685,98 @@ def check_record(notes, record, words):
         raise wq.Refused('the record %s is not in the notes folder %s' % (record, notes))
     if not os.path.isfile(path):
         raise wq.Refused('no record file %s in the notes folder' % record)
+    if os.path.dirname(os.path.realpath(path)) != os.path.realpath(notes) or \
+            not re.fullmatch(r'cos-boss-[\w.-]*\w\.md', os.path.basename(path)):
+        raise wq.Refused('%s is not a record of their words: name a cos-boss-....md file at the top of the notes'
+                         ' folder' % record)
     with open(path, 'rb') as f:
         text = f.read().decode('utf-8', 'replace')
-    # A quote that wraps across '> ' lines still holds their words: drop the quote marks for the compare only.
-    text = '\n'.join(re.sub(r'^[ \t]*(?:>[ \t]?)+', '', l) for l in text.splitlines())
-    if not re.search(r'(?<!\w)%s(?!\w)' % re.escape(squash(words)), squash(text)):
-        raise wq.Refused('%s does not hold their words as given: %r' % (record, words))
-    return os.path.realpath(path)
+    line = quoted_line(text, words)
+    if line is None:
+        raise wq.Refused('%s does not hold their words as given: %r. They must be a whole quotation or a whole line of it,'
+                         ' not part of a longer one, and nothing around them may read as an offer. If the boss wrote them, put them'
+                         ' on a line of their own in the record, after ">"' % (record, words))
+    return os.path.realpath(path), line
+
+
+HIS = re.compile(r'\b(?:Boss|they|their|them|typed|verbatim|answered)\b', re.I)
+ACK_LINE = re.compile(r'\W*\d{4}-\d\d-\d\d [\d:]+ [AP]M \w+ \u00b7 [\w.-]+ \u00b7 ')
+NOT_HIS = re.compile(r'\b(?:proposed|suggest\w*|reply|asked|or|example|would|could|can|may|should|options?|choices?|pick)\b[\w ]*\W*$'
+                     r'|\b(?:if|unless|until|once|whether|when|waiting|ha(?:s|d|ve)(?: not|n.t)|did(?: not|n.t)|never|needs?|please|missing|requires?'
+                     r'|not their|types|to (?:say|type|answer|reply))\b[^.;:]*:?[\s*_(]*$'
+                     r'|\banswering\b(?:(?!typed|verbatim|\bhis words?\b)[^:;])*$'    # 'answering Ask 2 ("Merge the fix"): ': the ask's own title
+                     r'|\banswering\b[^:;]*\([\s*_]*$'
+                     r'|\banswer(?:s|ed|ing)?\b(?:(?!typed|verbatim|\bhis words?\b)[^;)\]])*[(\[](?:(?!typed|verbatim|\bhis words?\b)[^;)\]])*$'
+                     r'|\b(?:was|were|is) (?:sent|asked|shown|told|(?:still )?needed)\b(?:(?!typed|said|answered|replied|wrote)[^.;:])*:?\W*$'
+                     r'|\b(?:cos|system|eng|design|ux|content|data|marketing|ops|product|claude)[\s*_]+(?:typed|answered|said|wrote|replied)\b[^.;:]*:?\W*$', re.I)
+OFFER = re.compile(r'\b(?:proposed|suggest\w*|example|would|could|can|may|should|must|options?|choices?|(?<!s )(?:pick|reply)|asked|if|when|waiting'
+                   r'|please|types|to (?:say|type|answer|reply)|ha(?:s|d|ve)(?: not|n.t)|did(?: not|n.t)|never|needs?)\b[^.;:]*:\W*$', re.I)
+QUOTED = re.compile(r'"([^"]+)"|“([^”]+)”')
+
+
+def _his(before):
+    """A quotation is their when nothing comes before it, or what does names them and doesn't end in an offer
+    ('Proposed words: ', 'reply "Yes" or '): the COS writes quotations of its own in a record too."""
+    if ACK_LINE.fullmatch(before):
+        return True
+    if not before.strip(' -*_>'):                    # as written: '"No" "Yes"' names nobody, so neither is their
+        return True
+    before = QUOTED.sub('', before)
+    return bool(HIS.search(before) and not NOT_HIS.search(before))
+
+
+def _choice(before, after):
+    """Is it the first of a row of choices: '"Yes" or "No"', or '"Yes" / "No"' with nobody named before it?"""
+    return bool(re.match(r'[\W_]*or\b[\W_]*["\u201c]', after)
+                or not before.strip(' -*_>') and re.match(r'[\s*_,/|-]*["\u201c]', after))
+
+
+def _offered(plain, n):
+    """Is line n in a list whose heading offers it ('Proposed words:', then one quotation a line)?"""
+    while n > 0:
+        n -= 1
+        line = plain[n].strip()
+        if line.rstrip(' *_').endswith(':'):
+            return bool(NOT_HIS.search(line) or OFFER.search(line))
+        if line and re.sub(r'^(?:[-*]|\d+[.)])\s*', '', QUOTED.sub('', line)).strip(' -*_>.,'):
+            return False                             # a line with words of its own ends the list
+    return False
+
+
+def quoted_line(text, words):
+    """The paragraph, '> ' block or quotation of a record that is their words and nothing
+    else, as one line; None without one. "No" isn't in "Not yet", "ship it" isn't in "Do
+    not ship it until I look", and the last line of a wrapped quote isn't a quote."""
+    def bare(s):
+        return squash(s).strip('"\u201c\u201d*_ ').rstrip('.!')
+    want = bare(words)
+    if not want:
+        return None
+    above = ''
+    for para in re.split(r'\n[ \t]*\n', text.replace('\r\n', '\n')):
+        lines = para.splitlines()
+        offer = bool(OFFER.search(above))            # 'Options:', then a blank line and the list
+        if not offer or para.strip()[:1] not in tuple('->*"\u201c0123456789'):
+            if not offer or para.strip()[:1] == '#' or HIS.search(para):
+                above = para.strip()                 # a line between an offer and its list changes nothing
+            offer = False
+        if offer:
+            continue
+        plain = [re.sub(r'^[ \t]*(?:>[ \t]?)+', '', l) for l in lines]
+        at = [i for i, l in enumerate(lines) if re.match(r'[ \t]*>', l)]
+        whole = [plain]                                  # a wrapped quote may drop its later marks
+        if at and not OFFER.search(' '.join(plain[:at[0]])):
+            whole += [plain[at[0]:], plain[at[0]:at[-1] + 1]]
+        for w in whole:
+            if bare(' '.join(w)) == want:
+                return squash(' '.join(w))
+        for i, flat in enumerate([squash(' '.join(plain))] + [squash(l) for l in plain]):   # a stray mark spoils one line only
+            if i > 1 and _offered(plain, i - 1):
+                continue                                 # a line under 'Proposed words:'
+            for m in QUOTED.finditer(flat):
+                if bare(m.group(1) or m.group(2)) == want and _his(flat[:m.start()]) and not _choice(flat[:m.start()], flat[m.end():]):
+                    return flat[max(0, m.start() - 80):m.end()].strip()
+    return None
 
 
 def ledger_path(args, notes):
@@ -747,7 +834,8 @@ class SideFiles(object):
     def committed(self):
         self.undos = []
 
-    def append_ledger(self, fields):
+    def append_ledger(self, fields, twins=0):
+        """twins: how many other answered asks have the same four fields, and so a line each of their own."""
         row = [ledger_clean(fields.get(k)) for k in LEDGER_COLS]
         row[LEDGER_COLS.index('boss_words')] = row[LEDGER_COLS.index('boss_words')][:LEDGER_WORDS_CAP]
         buf = io.StringIO()
@@ -760,6 +848,12 @@ class SideFiles(object):
             head = next(csv.reader(f, **LEDGER_KW), [])
         if head != LEDGER_COLS:
             raise wq.Refused('the ledger header is not the %d-column one; nothing written' % len(LEDGER_COLS))
+        same = [LEDGER_COLS.index(k) for k in LEDGER_SAME]
+        with open(self.ledger, newline='', encoding='utf-8') as f:
+            if sum(len(r) == len(LEDGER_COLS) and [r[i] for i in same] == [row[i] for i in same]
+                   for r in csv.reader(f, **LEDGER_KW)) > twins:
+                self.report['ledger'].update(written=False, why='already there: a run before this one was cut off')
+                return
         size = os.path.getsize(self.ledger)
         with open(self.ledger, 'rb') as f:
             f.seek(max(0, size - 1))
@@ -784,7 +878,7 @@ class SideFiles(object):
         except OSError as e:
             raise wq.WqError('could not append to the ledger %s: %s' % (path, e))
 
-    def write_card(self, path, card_id):
+    def write_card(self, path, card_id, outcome=None, checked=None):
         import write_through
         with open(path, 'rb') as f:
             old = f.read()
@@ -797,6 +891,11 @@ class SideFiles(object):
             raise wq.Refused('card %s is not a JSON object' % card_id)
         was = card.get('state')
         card['state'] = 'answered'
+        if outcome == 'yes' and card.get('outcome') == 'no' and not checked:
+            raise wq.Refused('card %s already has their no, on another ask: a yes here would reopen what that no closed.'
+                             ' If they changed their mind, give --words-checked "<why>"' % card_id)
+        if outcome:
+            card['outcome'] = outcome           # a row gated on the card opens on a yes only
         new = (json.dumps(card, indent=2, ensure_ascii=False) + '\n').encode('utf-8')
         self.report['card'] = {'path': path, 'card': card_id, 'state_was': was, 'written': not self.dry}
         if self.dry:
@@ -816,6 +915,28 @@ class SideFiles(object):
 
 # A bullet that asks nothing ends this way, so it reads as a note (rule 2) and wakes no one by itself.
 NOTE_END = ' expects: none'
+STOP_END = ' Stop that work now, and tell the COS what was left half done. expects: one line to the COS; size: 5 min'
+
+
+def _waiter_end(waiters, unread=()):
+    """What the team does next about rows their no left waiting: without it nobody would."""
+    end = ''
+    if waiters:
+        end = ' Next, for each row now waiting on Boss: drop it, take the wait off if it can go ahead without the' \
+              ' dropped row, or ask them again through the COS.'
+    return end + (' expects: those rows settled, none left waiting; size: 10 min' if waiters else
+                  ' expects: one line to the COS; size: 10 min')
+
+
+def _unread_files(wt):
+    """The queue files whose rows their no can't check: one out of step, and one wq has never read."""
+    import queue_import as qi
+    bad = set(wt.bad)
+    for name in os.listdir(wt.notes):
+        m = re.fullmatch(r'cos-queue-([a-z]+)\.md', name)
+        if m and m.group(1) in qi.TEAMS and m.group(1) not in wt.state:
+            bad.add(m.group(1))
+    return sorted('cos-queue-%s.md' % t for t in bad)
 
 
 def _inbox(c, now, who, team, text, frm=COS):
@@ -863,57 +984,154 @@ def _mark_gates_met(c, ask_id, who, now, at, proof):
     return marked, stale
 
 
-def _drop_refused(c, ask_id, who, now, words):
-    """Their no: drop each row the ask held that is not closed already. Returns their names."""
-    gone = []
-    for ref, _, _, item in _held_items(c, ask_id):
-        if item is not None and item['state'] not in ('done', 'dropped'):
-            wq.move_item(c, item, 'dropped', 'drop', who, 'their answer was no: ' + squash(words)[:200], now)
-            gone.append(ref)
+def _drop_refused(c, ask, who, now, words):
+    """Their no: drop every row the ask held, and every row whose Status waits on it
+    or on its card, that isn't closed already. Returns [(team, ref, the state it was in)]."""
+    ask_id, card = ask['id'], ask['card_id'] or ask['id']
+    items = [i for _, _, _, i in _held_items(c, ask_id) if i is not None]
+    items += c.execute("SELECT i.* FROM items i JOIN gates g ON g.item_id=i.id WHERE i.kind='row' AND i.in_file=1"
+                       " AND g.kind='boss' AND g.arg IN (?,?) AND g.released IS NULL ORDER BY i.team, i.id",
+                       (ask_id, card)).fetchall()
+    gone, seen = [], set()
+    for item in items:
+        if item['id'] in seen or item['state'] in ('done', 'dropped'):
+            continue
+        seen.add(item['id'])
+        wq.move_item(c, item, 'dropped', 'drop', who, 'their answer was no: ' + squash(words)[:200], now)
+        gone.append((item['team'], '%s:%s' % (item['team'], item['row_label']), item['state']))
     return gone
 
 
-def _answer(c, args, who, now, at, key, words, how, record, side, notes, out, ack=False):
+def _names_row(c, part, item_id):
+    m = ROW_PART.fullmatch(part)
+    try:
+        return bool(m) and wq.get_item(c, '%s:%s' % (m.group(1).lower(), m.group(2)))['id'] == item_id
+    except wq.WqError:
+        return False
+
+
+def _hold_waiters(c, ctx, ask_id, gone, who, now):
+    """Returns [(team, ref, the dropped row it waited on)], and
+    the plain asks that wait on one: they have no Status to hold, so they're only named."""
+    held, asks, seen = [], [], set()
+    refs = [ref for _, ref, _ in gone]
+    # a run cut off part way has dropped some already: their rows are held by now, but an ask still has to be named
+    earlier = [ref for ref, _, _, i in _held_items(c, ask_id) if i is not None and i['state'] == 'dropped' and ref not in refs]
+    for ref in refs + earlier:
+        dropped = wq.get_item(c, ref)
+        for a in c.execute("SELECT g.arg, i.id FROM gates g JOIN items i ON i.id=g.item_id"
+                           " WHERE g.kind='row' AND g.released IS NULL AND i.kind='ask' AND i.state='blocked'").fetchall():
+            if _names_row(c, 'row ' + a['arg'].replace(':', ' ', 1), dropped['id']):
+                asks.append('#%d waits on %s' % (a['id'], ref))
+        for g in [] if ref in earlier else c.execute("SELECT g.arg, i.* FROM gates g JOIN items i ON i.id=g.item_id WHERE g.kind='row'"
+                           " AND g.released IS NULL AND i.kind='row' AND i.in_file=1 ORDER BY i.team, i.id").fetchall():
+            try:
+                on = wq.get_item(c, g['arg'])['id']
+            except wq.WqError:
+                continue
+            item = wq.get_item(c, '#%d' % g['id'])
+            if on != dropped['id'] or item['state'] in ('done', 'dropped') or (g['id'], ref) in seen:
+                continue
+            seen.add((g['id'], ref))            # a Status can name the same row twice
+            if _bare_boss(c, ctx, item, lambda p: _names_row(c, p, dropped['id']),
+                           None, who, now, "their answer was no to %s, which this row waited on" % ref,
+                           'ask %s: they said no to %s' % (ask_id, ref), ask_id) is None:
+                raise wq.Refused("%s:%s waits on %s, which their no drops, and its Status doesn't name that row;"
+                                 ' nothing written' % (item['team'], item['row_label'], ref))
+            held.append((item['team'], '%s:%s' % (item['team'], item['row_label']), ref))
+    return held, asks
+
+
+def _answer(c, ctx, args, who, now, at, key, words, how, record, side, notes, out, ack=False):
     """The one write, inside the caller's transaction."""
     row = _get(c, 'asks', key)
     if row['state'] not in ANSWERABLE:
-        raise wq.Refused('%s is %s: only an open, asked, skipped or held ask can be answered'
-                         % (key, row['state']))
+        raise wq.Refused('%s is %s: only an open, asked, skipped or held ask can be answered%s'
+                         % (key, row['state'], '. If they changed their mind, the COS moves the rows by hand with their new'
+                            ' record in --why' if row['state'] == 'answered' else ''))
     _set(c, 'asks', row, who, at, 'answer',
          {'state': 'answered', 'boss_words': words, 'how': how, 'record_file': record, 'answered_at': at},
          answering=True)
     proof = {'kind': 'boss', 'ask': key, 'record': record, 'how': how, 'answered_at': at}
-    no = getattr(args, 'no', False)
-    gone = _drop_refused(c, key, who, now, words) if no else []
+    no, gone, waiters, asks, unread = not ack and args.no, [], [], [], []
+    if no:
+        if row['card_id'] and not args.items_dir:
+            raise wq.Refused('%s has a card (%s), and a no must close it too: give --items-dir' % (key, row['card_id']))
+        unread = _unread_files(ctx.wt)
+        if unread and not args.skip_unread:
+            raise wq.Refused("these queue files can't be read in step, so a row in them that waits on this ask could open"
+                             ' later: %s. Fix them, or give --skip-unread to go ahead; nothing written' % ', '.join(unread))
+    if not ack:
+        said = 'answer_no' if no else 'answer_yes'
+        what = {'id': key, 'outcome': said[7:]}
+        if getattr(args, 'words_checked', None):
+            what['words_checked'] = args.words_checked
+        _event(c, 'asks', key, at, who, said, None, json.dumps(what, sort_keys=True))
+    if no:
+        gone = _drop_refused(c, row, who, now, words)
+        waiters, asks = _hold_waiters(c, ctx, key, gone, who, now)
+        if waiters or len(gone) > 1:                # every waiter's line is in its file before any dropped row reads closed
+            ctx.wt.late = set(wq.get_item(c, ref)['id'] for _, ref, _ in gone)
+        out['files_not_checked'] = unread
+        out['asks_waiting'] = asks
     marked, stale = ([], []) if no else _mark_gates_met(c, key, who, now, at, proof)
-    team, said = row['owner_team'], squash(words)
+    team, said_words = row['owner_team'], squash(words)
     if ack:
         text = ('From COS (%s): the boss saw it: %s, marked read ("%s"), record %s, ask %s. Close the item on'
-                ' your side if it is still open. No reply needed.' % (zone_stamp(now), row['source'], said,
+                ' your side if it is still open. No reply needed.' % (zone_stamp(now), row['source'], said_words,
                                                                        record, key))
     else:
         text = 'From COS (%s): the boss answered %s (%s): "%s" (%s; record %s).' % (
-            zone_stamp(now), key, row['title'], said, how, record)
+            zone_stamp(now), key, row['title'], said_words, how, record)
+    if gone:
+        text += ' That is a no, so the rows it held are dropped: %s.' % _dropped_words(gone)
+    if waiters:
+        text += ' Waiting on a dropped row, so they now wait on Boss: %s.' % ', '.join(ref for _, ref, _ in waiters)
+    if unread:
+        text += " These queue files couldn't be read, so look in them by hand for rows that wait on a dropped one: %s." \
+                % ', '.join(unread)
     if marked:
         text += " Their word is marked on the held rows %s; the gate check opens them." % ', '.join(marked)
-    if gone:
-        text += ' That is a no, so the rows it held are dropped: %s.' % ', '.join(gone)
     if stale:
         text += ' Their yes covers %s too, but the Status there no longer waits on %s, so it does not open by itself. If the work should start, run bin/wq ready on it, with --why.' % (', '.join(stale), key)
-    if ack or gone or (marked and not stale):
+    stop = set(t for t, _, was in gone if was == 'in_progress')   # work was running: that team wakes
+    mine = [w for w in waiters if w[0] == team]
+    if team in stop:
+        text += STOP_END
+    elif mine or unread:
+        text += _waiter_end(mine, unread)
+    elif ack or gone or (marked and not stale):
         text += NOTE_END
     inbox_id = _inbox(c, now, who, team, text)
+    for other in sorted((set(t for t, _, _ in gone) | set(t for t, _, _ in waiters)) - {team}):
+        mine = [g for g in gone if g[0] == other]
+        wait = [(ref, on) for t, ref, on in waiters if t == other]
+        _inbox(c, now, who, other, 'From COS (%s): their answer was no to %s (%s): "%s" (record %s).%s%s%s' % (
+            zone_stamp(now), key, row['title'], said_words, record,
+            ' It held %s, now dropped.' % _dropped_words(mine) if mine else '',
+            ' %s.' % ', '.join('%s waited on %s, now dropped, so it waits on Boss' % w for w in wait) if wait else '',
+            STOP_END if other in stop else _waiter_end(wait) if wait else NOTE_END))
+    def four(*v):
+        return [ledger_clean(x)[:LEDGER_WORDS_CAP if i == 3 else None] for i, x in enumerate(v)]
+    twins = sum(four(*r) == four(record, row['title'], team, words) for r in c.execute(
+        "SELECT record_file, title, owner_team, boss_words FROM asks WHERE state='answered' AND id<>?", (key,)).fetchall())
     side.append_ledger({'when_at': when_at(at), 'source': LEDGER_SOURCE.get(how, how), 'record': record, 'answer': row['title'],
-                        'team': team, 'kind': args.kind_col or row['kind'], 'boss_words': words})
+                        'team': team, 'kind': args.kind_col or row['kind'], 'boss_words': words}, twins)
     card = None
     if row['card_id'] and args.items_dir:
-        side.write_card(card_path(args.items_dir, row['card_id']), row['card_id'])
+        side.write_card(card_path(args.items_dir, row['card_id']), row['card_id'],
+                        None if ack else 'no' if no else 'yes', not ack and args.words_checked)
     elif row['card_id']:
         card = {'card': row['card_id'], 'written': False, 'why': 'no --items-dir'}
-    out.update(gates_met=marked, not_marked=stale, dropped=gone, inbox=inbox_id)
+    out.update(gates_met=marked, not_marked=stale, dropped=[ref for _, ref, _ in gone],
+               waits_on_boss=[ref for _, ref, _ in waiters], inbox=inbox_id)
     if card is not None:
         out['card'] = card
     return 'asks', key
+
+
+def _dropped_words(gone):
+    return ', '.join(ref + (' (was in progress: stop it)' if was == 'in_progress' else '') for _, ref, was in gone)
 
 
 def _answer_show(out, side):
@@ -922,8 +1140,17 @@ def _answer_show(out, side):
         ans = dict(out)
         ans.update(side.report)
         payload['answer'] = ans
-        lines.append('answered: %s, Inbox bullet %d to %s' % ('a no, %d held row(s) dropped' % len(out['dropped']) if out['dropped'] else
-                     '%d held row(s) marked met' % len(out['gates_met']), out['inbox'], payload['ask']['owner_team']))
+        lines.append('answered: %s, Inbox bullet %d to %s' % (
+            'a no, %d held row(s) dropped' % len(out['dropped']) if payload['ask']['outcome'] == 'no'
+            else '%d held row(s) marked met' % len(out['gates_met']), out['inbox'], payload['ask']['owner_team']))
+        lines.append('their words, as the record has them: %s' % out['record_line'])
+        if out['waits_on_boss']:
+            lines.append('waited on a dropped row, now waiting on Boss: %s' % ', '.join(out['waits_on_boss']))
+        if out.get('asks_waiting'):
+            lines.append('asks that wait on a dropped row and will open: %s' % ', '.join(out['asks_waiting']))
+        if out.get('files_not_checked'):
+            lines.append("not checked for rows that wait on these, since the file can't be read in step: %s"
+                         % ', '.join(out['files_not_checked']))
         if out['not_marked']:
             lines.append('yes noted, but not waiting on %s any more, so their team runs bin/wq ready: %s' % (key, ', '.join(out['not_marked'])))
         if 'ledger' in side.report:
@@ -944,21 +1171,59 @@ def _answer_prep(args, ctx):
     if args.how not in ASK_HOWS:
         raise wq.Refused('--how is one of %s, not %r' % ('|'.join(ASK_HOWS), args.how))
     notes = _notes_dir(args)
-    check_record(notes, args.record, args.words)
+    _, line = check_record(notes, args.record, args.words)
     dry = getattr(ctx, 'wt', None) is not None and ctx.wt.dry_run
     side = SideFiles(ledger_path(args, notes), dry=dry)
-    return who, now, at, args.record.strip(), side, notes
+    return who, now, at, args.record.strip(), side, notes, line
+
+
+NOT_YET = re.compile(r'(?:no\b\W*(?=not\b)|no\b\s*[,.;:\u2014-]+\s*)?(?:not (?:yet|now|until|before)|wait|later|hold off'
+                     r'|skip(?=(?: (?:it|this|that)(?: one)?)?(?:\W*$| (?:for (?:now|today|tonight)|today|tonight|tomorrow|until|till)\b)))\b', re.I)
+HAS_NO = re.compile(r"\b(?:maybe|perhaps|pause|delay|postpone|defer|if|unless|(?<!at )once|no|nope|not|never|hold|kill|stop|nah|naw|negative|reject\w*|declin\w*|den(?:y|ied)|refus\w*|veto\w*|cancel\w*|drop|skip|scrap|forget|pass|against|wait|later|until|after|disagree\w*|bad|risky|wrong|unsafe|leave (?:it|this|that)|\w+n['\u2019]t|don['\u2019]?t|can['\u2019]?t|cannot|won['\u2019]?t)\b", re.I)
+STARTS_NO = re.compile(r"(?:no|nope|nah|don['\u2019]?t|do not|not(?! (?:sure|certain|clear|really))|never|stop|cancel|denied|declined|skip)\b", re.I)
+
+
+# A go-ahead that opens like a no ("No problem, go ahead"): a dropped row can't be put back by a new answer.
+GO_AHEAD = re.compile(r"no\b\W*(?:\w+\W+){0,2}?(?:problems?|worries|objections?|concerns?|issues?|changes?|notes?|need|questions?|doubt)\b|not bad\b"
+                      r"|not (?:a|an|any) (?:\w+ )?(?:problem|issue|concern|worry|blocker)\b"
+                      r"|(?:don['\u2019]?t|do not) (?:wait|stop|hold|worry)\b", re.I)
+# ... or that turns into one part way ("Never mind, go ahead"). "Don't do it" is a no, so a go-ahead right after a not is left out.
+SAYS_GO = re.compile(r"\b(?:go ahead|go for it|ship (?:it|this|that|them)|do (?:it|this|that|them)|proceed|fine|yes|yep|sounds good)\b", re.I)
+NOT_GO = re.compile(r"\b(?:not|never|don['\u2019]?t) (?:%s)" % SAYS_GO.pattern, re.I)
+
+
+def check_outcome(args):
+    """An answer says what it means for the rows it holds: exactly one of --yes and --no."""
+    words = squash(args.words or '').lstrip('"\u201c*_ (-')
+    if args.yes == args.no:
+        raise wq.Refused('say what the answer means for the rows it holds: --yes lets them open, --no drops them.'
+                         ' "Not yet" is neither: use wq boss skip')
+    if NOT_YET.match(words):
+        raise wq.Refused('%r is neither a yes nor a no: use wq boss skip, with --until' % words)
+    if args.words_checked is not None and len(args.words_checked.split()) < 3:
+        raise wq.Refused('--words-checked says why these words mean what the flag says: three words or more')
+    reads_go = GO_AHEAD.match(words) or SAYS_GO.search(NOT_GO.sub('', words))
+    if ((HAS_NO.search(words) or STARTS_NO.match(words)) if args.yes
+            else not STARTS_NO.match(words) or reads_go) and not args.words_checked:
+        raise wq.Refused('--%s does not fit their words: %r %s. Read them again; if it is right, give --words-checked'
+                         ' "<why>", which is kept with the answer' % (
+                             ('yes', words, 'have a no, maybe, if, hold or the like in them') if args.yes else
+                             ('no', words, 'can be read as a go-ahead' if STARTS_NO.match(words) else "don't start with a no")))
 
 
 def cmd_boss_answer(args, ctx):
     def go():
         key = _check_id('asks', args.ask)
-        who, now, at, record, side, notes = _answer_prep(args, ctx)
+        check_outcome(args)
+        if args.no and getattr(ctx, 'wt', None) is None:
+            raise wq.Refused('a no changes rows in the queue files: add --write-through')
+        who, now, at, record, side, notes, line = _answer_prep(args, ctx)
         out = {}
 
         def tx(c):
             out.clear()
-            return _answer(c, args, who, now, at, key, args.words, args.how, record, side, notes, out)
+            out['record_line'] = line
+            return _answer(c, ctx, args, who, now, at, key, args.words, args.how, record, side, notes, out)
         return tx, _answer_show(out, side), side
     return _go(args, ctx, go)
 
@@ -981,21 +1246,25 @@ def cmd_boss_ack(args, ctx):
         team = ack_team(f)
         if team is None:
             raise wq.Refused('no owning team in the file name %r (<team>-to-cos-..., closed-<team>-...)' % f)
-        who, now, at, record, side, notes = _answer_prep(args, ctx)
+        who, now, at, record, side, notes, line = _answer_prep(args, ctx)
         fields = {'kind': 'ack', 'owner_team': team, 'title': 'ack %s' % f, 'source': f, 'team_ask_file': f,
                   'filed_at': at, 'state': 'filed'}
         out = {}
 
         def tx(c):
             out.clear()
+            out['record_line'] = line
             key = _insert_row(c, 'asks', who, at, fields)
             _set(c, 'asks', _get(c, 'asks', key), who, at, 'open', {'state': 'open'})
-            return _answer(c, args, who, now, at, key, args.words, args.how, record, side, notes, out, ack=True)
+            return _answer(c, ctx, args, who, now, at, key, args.words, args.how, record, side, notes, out, ack=True)
         return tx, _answer_show(out, side), side
     return _go(args, ctx, go)
 
 
-def untag_status(status, ask_id):
+ROW_PART = re.compile(r'row\s+([\w-]+)\s+(\S+)', re.I)
+
+
+def untag_status(status, names):
     """The Status with its tag put back to a bare boss tag, or None when no tag names the ask."""
     hit = [0]
 
@@ -1003,8 +1272,7 @@ def untag_status(status, ask_id):
         inner = m.group(1)
         out = []
         for p in inner.split(';'):
-            jm = BOSS_PART.fullmatch(p.strip())
-            if jm and jm.group(1) == ask_id:
+            if names(p.strip()):
                 hit[0] += 1
                 p = p.replace(p.strip(), 'boss', 1)
             out.append(p)
@@ -1019,13 +1287,22 @@ def untag_status(status, ask_id):
 
 def _untag_row(c, ctx, item, ask_id, who, now):
     """Put the row's tag back when an ask is withdrawn. None when its Status no longer names the ask."""
+    def names(p):
+        m = BOSS_PART.fullmatch(p)
+        return m and (m.group(1) or '').lower() == ask_id
+    return _bare_boss(c, ctx, item, names, ask_id, who, now,
+                       "the boss's word (ask %s withdrawn, bare boss gate)" % ask_id, 'ask %s withdrawn' % ask_id, ask_id)
+
+
+def _bare_boss(c, ctx, item, names, boss_was, who, now, hold, why, ask_id):
+    """None when it picks none."""
     import queue_import as qi
     ref = '%s:%s' % (item['team'], item['row_label'])
     gates = wq.active_gates(c, item['id'])
     status_same = item['status_text'] is not None and not item['status_moved'] and (
         item['status_state'] is None or item['state'] == item['status_state'])
     cur = item['status_text'] if status_same else qi.canonical_status(c, item, gates)
-    new = untag_status(cur or '', ask_id)
+    new = untag_status(cur or '', names)
     if new is None:
         return None
     gc = ctx.wt.gc() if getattr(ctx, 'wt', None) is not None else qi.load_gate_check()
@@ -1034,21 +1311,20 @@ def _untag_row(c, ctx, item, ask_id, who, now):
             ('boss', None) not in [(g['kind'], g['arg']) for g in m['gates']]:
         raise wq.Refused('%s would not read as waiting on a bare boss gate (Status %r); nothing written'
                          % (ref, new))
-    if item['state'] == 'blocked' and _regate_in_place(c, item['id'], m['gates'], now, boss_was=ask_id):
+    if item['state'] == 'blocked' and _regate_in_place(c, item['id'], m['gates'], now, boss_was=boss_was):
         upd = {'state': 'blocked', 'status_state': 'blocked', 'updated': now}
     else:
         upd = qi._apply_state(c, item, m, item['team'], now, new)
     upd.update(status_text=new, status_moved=0, row_raw=None)
     kind = upd.get('hold_kind', item['hold_kind'])
     reason = upd.get('hold_reason', item['hold_reason'])
-    if not kind or (kind == 'boss' and reason in (None, '', boss_hold_reason(ask_id), 'boss %s' % ask_id)):
-        upd.update(hold_kind='boss', hold_clock=None,
-                   hold_reason="the boss's word (ask %s withdrawn, bare boss gate)" % ask_id)
+    if not kind or boss_was is None or (kind == 'boss' and reason in (None, '', boss_hold_reason(ask_id), 'boss %s' % ask_id)):
+        upd.update(hold_kind='boss', hold_clock=None, hold_reason=hold)
     cols = sorted(upd)
     c.execute('UPDATE items SET %s WHERE id=?' % ', '.join('%s=?' % k for k in cols),
               [upd[k] for k in cols] + [item['id']])
     wq.add_event(c, now, who, 'boss_unhold', item_id=item['id'], frm=item['state'], to=upd['state'],
-                 why='ask %s withdrawn' % ask_id, proof={'ask': ask_id, 'status_was': cur, 'status': new,
+                 why=why, proof={'ask': ask_id, 'status_was': cur, 'status': new,
                                                          'hold': dict((k, upd.get(k, item[k])) for k in wq.HOLD_COLS)})
     return new
 
@@ -1359,12 +1635,16 @@ def add_parsers(sub, common, wtp=None):
     an.add_argument('ask', help='the ask id, a-<n>')
     an.add_argument('--words', required=True, help='their words, as typed (typos kept)')
     an.add_argument('--how', required=True, choices=ASK_HOWS)
-    an.add_argument('--yes', action='store_true', help='a yes: the rows it held open on the next gate check')
-    an.add_argument('--no', action='store_true', help='a no: the rows it held are dropped')
+    an.add_argument('--yes', action='store_true', help='a yes (also a pick, or a yes with changes): the rows it held open')
+    an.add_argument('--no', action='store_true', help='a no: the rows it held are dropped, in the same step')
     an.add_argument('--record', required=True, help='the record file in the notes folder that holds their words')
     an.add_argument('--kind-col', help="the ledger's kind column (default: the ask's kind)")
     an.add_argument('--ledger', help='the ledger (default <notes-dir>/%s)' % LEDGER_NAME)
     an.add_argument('--items-dir', help='the decision cards folder: the card gets state answered (no default)')
+    an.add_argument('--words-checked', metavar='WHY', help='their words read oddly for the flag (a yes with a "not" in it):'
+                    ' why the flag is right; kept with the answer')
+    an.add_argument('--skip-unread', action='store_true', help="with --no: go ahead although a queue file can't be read;"
+                    ' the owner is told to look in it by hand')
     an.set_defaults(fn=cmd_boss_answer)
     ak = jsub.add_parser('ack', parents=wt_parents,
                          help='file an ask of kind ack for a report and answer it at once (COS)')

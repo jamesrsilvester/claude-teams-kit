@@ -24,7 +24,7 @@ One change, with the write-through on:
         same label), bullets where it has bullets, and gate_check's rows() must
         agree with ours, as the importer checks.
      f. Record the layout (doc_lines), the written row and bullet text, and the
-        new sha256 and size in docs, so the next import sees no change.
+        new sha256 and size in docs, so the next import sees no change. A Status written with --note must also map back to the row's state and gates.
      g. Re-read the file; if it changed since step a (a hand edit mid-change),
         give up (Busy, nothing written). Else write a temp file in the same
         folder (the file's mode kept), fsync, os.replace.
@@ -44,6 +44,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -66,6 +67,14 @@ def sha256(data):
 
 def queue_file(notes, team):
     return os.path.join(notes, 'cos-queue-%s.md' % team)
+
+
+def same_queue_file(was, path):
+    """One queue file in one folder. The folder may be spelled with other capitals; the file itself is never matched by
+    what it holds or links to."""
+    return os.path.realpath(was) == os.path.realpath(path) or (
+        os.path.basename(was) == os.path.basename(path) and not os.path.islink(path)
+        and wq.same_file(os.path.dirname(was), os.path.dirname(path)))
 
 
 def lock_path(args, notes):
@@ -153,10 +162,12 @@ class WriteThrough(object):
 
     def _reset(self):
         self.state = {}      # team -> {'path', 'data', 'mode', 'before', 'imported'}
+        self.late = set()    # item ids whose new lines go out in a second pass over the files
         self.bad = {}        # team -> why its file can't be written now
         self.mark = None     # the last event id before the change
         self.pending = []    # teams imported first whose event waits for the change's subject
-        self.written = []    # (path, old bytes, mode): files replaced in this attempt
+        self.written = []    # (path, old bytes, mode, new bytes): files replaced in this attempt
+        self.second = None   # how many of them the first pass wrote, once a second pass starts
         self.attempt = {}    # team -> report entry for this attempt
 
     def gc(self):
@@ -194,11 +205,14 @@ class WriteThrough(object):
             teams = sorted(set(h.strip().partition(':')[0].lower() for h in (a.holds or [])))
             return teams, None, True
         if fn == 'cmd_boss_answer':
-            # the owning team gets the Inbox bullet; the held rows' gates are marked met in
-            # the database only, so their files do not change
+            # the owning team gets the Inbox bullet. On a yes the held rows' gates are marked met in
+            # the database only, so their files do not change; on a no those rows are dropped
+            # and any row that waits on one is held, in whatever team: every file is read first
             r = c.execute('SELECT owner_team FROM asks WHERE id=?', (a.ask,)).fetchone()
-            held = [h['team'] for h in c.execute('SELECT DISTINCT team FROM ask_holds WHERE ask_id=?', (a.ask,))] if getattr(a, 'no', False) else []
-            return sorted({r['owner_team'], *held}) if r is not None else [], None, True
+            if r is None or not a.no:
+                return ([r['owner_team']] if r is not None else []), None, True
+            return sorted(set([r['owner_team']] + [h['team'] for h in c.execute(
+                'SELECT team FROM docs UNION SELECT team FROM ask_holds WHERE ask_id=?', (a.ask,))])), None, False
         if fn == 'cmd_boss_ack':
             import boss
             team = boss.ack_team(a.file)
@@ -262,7 +276,7 @@ class WriteThrough(object):
             self.bad[team] = '%s is not a team with a queue file; nothing written' % team
             return
         doc = c.execute('SELECT * FROM docs WHERE team=?', (team,)).fetchone()
-        if doc is not None and os.path.realpath(doc['path']) != os.path.realpath(path):
+        if doc is not None and not same_queue_file(doc['path'], path):
             self.bad[team] = ('the database read %s from %s, not from %s; nothing written'
                               % (name, doc['path'], path))
             return
@@ -322,13 +336,18 @@ class WriteThrough(object):
             if e['item_id'] is not None:
                 r = c.execute('SELECT * FROM items WHERE id=?', (e['item_id'],)).fetchone()
                 if r['kind'] == 'row':
+                    if not r['in_file'] and r['state'] not in ('done', 'dropped') and c.execute(
+                            "SELECT 1 FROM events WHERE item_id=? AND action='archive'", (r['id'],)).fetchone():
+                        # open work nobody would see: its line is in the archive, not in the queue file
+                        raise wq.Refused("%s's row %s is in the archive, so opening it would show nowhere. Add a new row"
+                                         ' that names it; nothing written' % (r['team'], r['row_label']))
                     touched.setdefault(r['team'], set()).add(('item', r['id']))
                     subjects.setdefault(r['team'], ('item', r['id']))
             if e['inbox_id'] is not None:
                 r = c.execute('SELECT * FROM inbox WHERE id=?', (e['inbox_id'],)).fetchone()
                 touched.setdefault(r['to_team'], set()).add(('inbox', r['id']))
                 subjects.setdefault(r['to_team'], ('inbox', r['id']))
-        changes = {}
+        changes, first = {}, {}
         for team in sorted(touched):
             keys = touched[team]
             if team in self.bad:
@@ -339,6 +358,10 @@ class WriteThrough(object):
             st = self.state[team]
             after = qi.render_team_lines(c, team)
             self.check_only(team, st['before'], after, keys)
+            had = set(k for k, _ in st['before'])
+            if any(k[0] == 'inbox' and k not in had and qi.old_place(after, k) for k in keys):
+                raise wq.Refused("%s's queue file holds an ask with these very words under an older Inbox heading."
+                                 ' Nothing was written. Change or add a word to send it again' % team)
             new = '\n'.join(line for _, line in after).encode('utf-8')
             if new == st['data']:
                 continue
@@ -351,6 +374,11 @@ class WriteThrough(object):
             c.execute('UPDATE docs SET path=?, sha256=?, bytes=? WHERE team=?',
                       (st['path'], sha256(new), len(new), team))
             changes[team] = new
+            late = set(('item', i) for i in self.late)
+            if late & set(k for k, _ in after):
+                was = dict((k, re.sub(r'\[gate:[^\]]*\]', lambda m: re.sub(r'\brow\s+[\w-]+\s+[^\s;\]]+', 'boss', m.group(0)), line))
+                           for k, line in st['before'] if k in late)
+                first[team] = '\n'.join(was.get(k, line) for k, line in after).encode('utf-8')
         for team in self.pending:
             if team in subjects:
                 kind, rid = subjects[team]
@@ -367,6 +395,10 @@ class WriteThrough(object):
             if entry['written'] or entry['imported_first'] or team in touched:
                 self.attempt[team] = entry
         for team in sorted(changes):
+            self.replace(team, first.get(team, changes[team]))
+        self.second = len(self.written)
+        for team in sorted(first):
+            self.state[team]['data'] = first[team]
             self.replace(team, changes[team])
 
     def check_only(self, team, before, after, keys):
@@ -408,7 +440,14 @@ class WriteThrough(object):
                     raise wq.Refused('line %d of %s would read back as a %s bullet, not %s: %r; nothing written'
                                      % (i + 1, name, got, st, line[:120]))
             if want == 'row':
-                it = c.execute('SELECT row_label, row_seq FROM items WHERE id=?', (key[1],)).fetchone()
+                it = c.execute('SELECT * FROM items WHERE id=?', (key[1],)).fetchone()
+                if it['status_moved'] and wq.note_of(c, it):
+                    got = qi.map_status(self.gc(), rec['cells'][4], self.notes, self.now)
+                    if got['state'] != it['state'] or got.get('gate_faults') or \
+                            qi.gate_words(got['gates']) != qi.gate_words(
+                                [{'text': qi.writer_gate_text(c, g)} for g in wq.active_gates(c, it['id'])]):
+                        raise wq.Refused('the Status %r would not read back as %s; nothing written'
+                                         % (rec['cells'][4][:120], it['state']))
                 if (rec['label'], rec['seq']) != (it['row_label'], it['row_seq']):
                     raise wq.Refused('line %d of %s would read back as row %s~%d, not %s~%d; nothing written'
                                      % (i + 1, name, rec['label'], rec['seq'], it['row_label'], it['row_seq']))
@@ -456,8 +495,12 @@ class WriteThrough(object):
             upd = {'line_raw': line, 'line_state': e['state'], 'bkey': rec['bkey'], 'bseq': rec['bseq'],
                    'in_file': 1}
             cols = sorted(upd)
-            c.execute('UPDATE inbox SET %s WHERE id=?' % ', '.join('%s=?' % k for k in cols),
-                      [upd[k] for k in cols] + [ref])
+            try:
+                c.execute('UPDATE inbox SET %s WHERE id=?' % ', '.join('%s=?' % k for k in cols),
+                          [upd[k] for k in cols] + [ref])
+            except sqlite3.IntegrityError:
+                raise wq.Refused("%s's Inbox held an ask with these very words before, and its line is gone from the file."
+                                 ' Nothing was written. Change or add a word to send it again' % team)
 
     def replace(self, team, new):
         st = self.state[team]
@@ -471,7 +514,7 @@ class WriteThrough(object):
             raise wq.Busy('%s changed while the change was being made (a hand edit?): nothing written;'
                           ' run it again' % os.path.basename(path))
         atomic_write(path, new, st['mode'])
-        self.written.append((path, st['data'], st['mode']))
+        self.written.append((path, st['data'], st['mode'], new))
 
     def committed(self):
         self.written = []  # committed: nothing after this may put an old file back
@@ -490,9 +533,17 @@ class WriteThrough(object):
         self.attempt = {}
 
     def rolled_back(self):
-        """The transaction did not commit: put back any file this attempt replaced."""
-        for path, old, mode in reversed(self.written):
+        """The transaction did not commit: put back any file this attempt replaced, unless someone edited it since. An edited file from the second pass keeps its dropped rows, so the files written before it stay too: they hold
+        the rows that wait on those. That is how a kill leaves them, and a rerun finishes it."""
+        for n, (path, old, mode, new) in reversed(list(enumerate(self.written))):
             try:
+                with open(path, 'rb') as f:
+                    if f.read() != new:
+                        sys.stderr.write('wq: %s was edited by hand while this ran, so it was not put back: it holds that edit'
+                                         ' and this run\'s lines. Run the command again\n' % path)
+                        if self.second is not None and n >= self.second:
+                            break
+                        continue
                 atomic_write(path, old, mode)
             except OSError as e:
                 sys.stderr.write('wq: write-through could not put %s back after a failed commit: %s\n' % (path, e))
@@ -502,7 +553,10 @@ class WriteThrough(object):
     # ---- the report on the command's payload
 
     def report(self):
-        return {'notes_dir': self.notes, 'files': self.files}
+        out = {'notes_dir': self.notes, 'files': self.files}
+        if qi.word_list_fault():
+            out['word_list'] = qi.word_list_fault()
+        return out
 
     def report_lines(self):
         out = []
@@ -512,6 +566,8 @@ class WriteThrough(object):
                 out.append('imported %s first: it changed since wq last read it' % os.path.basename(f['file']))
             if f['written']:
                 out.append('wrote %s (%d bytes)' % (f['file'], f['bytes']))
+        if qi.word_list_fault():
+            out.append(qi.word_list_fault())
         return out
 
 
@@ -525,6 +581,11 @@ def run(args, ctx):
     if not os.path.isdir(notes):
         raise wq.WqError('no notes folder at %s' % notes)
     wt = WriteThrough(args, notes)
+    try:                     # Ops's two files are read before the lock: a slow one holds up no other writer
+        wt.gc()
+    except wq.WqError:
+        pass                 # a change that needs it refuses when it uses it; a renew, which writes no file, goes on
+    qi.load_reason_kind()
     lock = None
     wq.set_deadline(time.monotonic() + wq.WT_DEADLINE_S)
     if not wt.dry_run:
